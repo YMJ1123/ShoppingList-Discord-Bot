@@ -141,6 +141,18 @@ stray.tabs["淘寶"][3] += ["", "雜項"]          # J 欄有沒標題的資料
 Store(stray).ensure_layout()
 check("新欄位避開沒標題的雜項資料", stray.tabs["淘寶"][0][8:], ["結算批次", "", "ID"])
 
+fresh = FakeSheets({"工作表1": [["保留"]]})
+fresh_store = Store(fresh)
+fresh_store.ensure_layout()
+check("新試算表建立兩個完整商品分頁", [fresh.tabs[t][0] for t in sheets.TABS], [HEAD + ["結算批次", "ID"]] * 2)
+check("保留其他分頁", fresh.tabs["工作表1"], [["保留"]])
+fresh.tabs[LEDGER] = []
+fresh_store.ensure_layout()
+check("分頁建立後中斷可以補回帳本標題", fresh.tabs[LEDGER], [sheets.LEDGER_HEADER])
+fresh.tabs["淘寶"].append(["手動加入的牙刷"])
+manual_id = fresh_store.rows()[0]["id"]
+check("啟動後手動新增也取得穩定 ID", bool(manual_id) and fresh_store.rows()[0]["id"] == manual_id, True)
+
 print("\nrows")
 rows = store.rows()
 check("跳過空列、列號正確、數量空白當 1", [(r["tab"], r["row"], r["name"], r["qty"], r["buyer"], r["batch"]) for r in rows],
@@ -328,6 +340,9 @@ check("刪列回 503 不盲目重送", retry_count(lambda api: api.batch([{"dele
 check("建立分頁回 500 不盲目重送", retry_count(lambda api: api.batch([{"addSheet": {}}]), [500, 200]), 1)
 check("設定絕對儲存格值可重試", retry_count(lambda api: api.update([{"range": "A1", "values": [[1]]}]), [503, 200]), 2)
 check("429 代表請求遭拒，新增仍可等待重試", retry_count(lambda api: api.append("淘寶", ["商品"]), [429, 200]), 2)
+
+check("被拒絕的舊憑證可更新一次再送", retry_count(lambda api: api.append("淘寶", ["商品"]), [401, 200]), 2)
+check("持續授權失敗會停止", retry_count(lambda api: api.meta(), [401]), 2)
 
 print("\nshopping.url_key / platform")
 check("淘寶／天貓只認商品 ID", [shopping.url_key(u) for u in (

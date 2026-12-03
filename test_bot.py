@@ -1338,7 +1338,7 @@ async def delete_choices():
     prompt = SENT[-1]
     check("多筆先列出編號，而且還沒指定列", ("1." in prompt.content and "USB風扇" in prompt.content, seen[-1].get("rowId")), (True, None))
     await send(AMY, "刪除 2")
-    check("「刪除 2」使用第二筆固定 ID", seen[-1].get("rowId"), "fan-usb")
+    check("「刪除 2」使用第二筆固定 ID", (seen[-1].get("rowId"), seen[-1]["choice"]["id"]), ("fan-usb", "fan-usb"))
     check("選擇不再依賴當時的列號", "rowNumber" in seen[-1], False)
     check("選完回報刪掉的名稱", "USB風扇" in SENT[-1].content, True)
     check("選完清掉選項", bot.DELETE_CHOICES, {})
@@ -1354,6 +1354,8 @@ async def delete_choices():
     calls = len(seen)
     await send(AMY, "1", reply_to=old_prompt.id)
     check("回覆舊選項的數字不算", len(seen), calls)
+    await send(AMY, "刪除 2", reply_to=old_prompt.id)
+    check("回覆舊訊息的明確刪除指令也不能使用新選項", len(seen), calls)
     await send(AMY, "2", reply_to=new_prompt.id)
     check("回覆目前選項的 2 才刪", seen[-1].get("rowId"), "fan-usb")
 
@@ -1368,7 +1370,7 @@ async def delete_choices():
     moved.append(True)
     await send(AMY, "刪除 2")
     check("選擇的固定 ID 已不存在 → 說明沒有刪、請他重說", SENT[-1].content,
-          "你選的那一筆已經不在清單裡了（可能剛被刪掉），所以**沒有刪任何東西**。\n還要刪的話請重新說一次。")
+          "你選的那一筆已被修改或刪除，所以**沒有刪任何東西**。\n還要刪的話請重新說一次。")
     check("選項作廢，不能拿舊編號再試", bot.DELETE_CHOICES, {})
     moved.clear()
 
@@ -2415,5 +2417,46 @@ try:
 except openai.RateLimitError:
     gave_up = True
 check("一直 429 → 試 6 次後放棄", (gave_up, always.calls), (True, 6))
+
+async def user_queries():
+    stub(sheet=[*SHEET, dict(SHEET[0], buyer="amy", name="我的牙刷")])
+    await send(AMY, "購物說明")
+    check("使用說明在頻道內提供查詢指令", "查結算" in SENT[-1].content, True)
+    await send(AMY, "我的清單")
+    check("依本人篩選登記", ("我的牙刷" in SENT[-1].content, "小米風扇" in SENT[-1].content), (True, False))
+    await send(CAROL, "我的清單")
+    check("清單為空有明確回覆", "沒有待結算" in SENT[-1].content, True)
+    stub()
+    state = await settle_and_confirm(AMY, [SHOT])
+    batch = state["batch"]
+    await send(AMY, "查結算")
+    check("近期結算可查批次及狀態", (batch in SENT[-1].content, "認領中" in SENT[-1].content), (True, True))
+    await send(BOB, f"查結算 {batch}")
+    check("結算查詢回覆金額", "990" in SENT[-1].content, True)
+    await bot.on_message(FakeMsg(AMY, FakeChannel(2), f"查結算 {batch}"))
+    check("其他頻道無法取得批次", "找不到" in SENT[-1].content, True)
+    state["commit_attempt"] = {"writes": []}
+    await send(AMY, "查結算")
+    check("尚待寫入的結算不列入查詢", batch in SENT[-1].content, False)
+
+
+asyncio.run(user_queries())
+
+
+async def startup_retry():
+    from unittest.mock import AsyncMock, patch
+    with patch.object(bot, "prepare_sheet", AsyncMock(side_effect=[OSError("暫時離線"), None])) as prepare:
+        with patch.object(bot.asyncio, "sleep", AsyncMock()) as sleep:
+            await bot.bot.setup_hook()
+    check("Gateway 前初始化會等待並重新還原", (prepare.await_count, sleep.await_args.args), (2, (2,)))
+
+
+asyncio.run(startup_retry())
+
+row = dict(SHEET[0], id="stable", batch="")
+selected = bot._choice(1, row)
+selection_store = SimpleNamespace(rows=lambda: [dict(row, qty=2)])
+changed = bot.sheet_action(selection_store, {"action": "delete", "senderName": "bob", "rowId": "stable", "choice": selected})
+check("多筆刪除核對顯示給使用者時的數量", changed.json()["status"], "changed")
 
 print(f"\n全部 {PASSED} 項測試通過 ✓\n")

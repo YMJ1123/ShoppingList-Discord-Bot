@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!requirements-production.txt
+!bot.py
+!sheets.py
+!shopping.py
+!settle.py

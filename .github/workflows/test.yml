@@ -1,0 +1,20 @@
+name: Shopping bot tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DISCORD_TOKEN: offline-test
+      GROQ_API_KEY: offline-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements-production.txt
+      - run: python test_store.py && python test_settle.py && python test_bot.py
+      - run: node workflow/test_delete_target.js && node workflow/test_settle_plan.js
+      - run: docker build -t shoppinglist-bot:test .

@@ -1,0 +1,21 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      STATE_DIR: /data
+      GOOGLE_CREDENTIALS: /run/secrets/google-oauth.json
+      TZ: Asia/Taipei
+    volumes:
+      - bot_state:/data
+      - type: bind
+        source: ${GOOGLE_OAUTH_FILE:-../v2-secrets/google-oauth.json}
+        target: /run/secrets/google-oauth.json
+        read_only: true
+        bind:
+          create_host_path: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+volumes:
+  bot_state:

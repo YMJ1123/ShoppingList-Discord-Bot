@@ -57,7 +57,7 @@ v2 的使用方式見 [USAGE.md](USAGE.md)。本文件後半保留原 n8n workfl
 Python 套件依 `requirements.txt` 安裝：
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-production.txt
 ```
 
 ---
@@ -119,7 +119,7 @@ GOOGLE_CREDENTIALS=/run/secrets/google-oauth.json
 ### 2. 安裝相依套件
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-production.txt
 ```
 
 ### 3. 啟動 bot
@@ -130,34 +130,16 @@ python bot.py
 
 ### v2 部署（Docker Compose）
 
-v2 的 bot 服務使用以下設定範例。`shoppinglist-bot` 映像採用已驗證的固定套件版本，程式碼和 OAuth 憑證分別唯讀掛載。
+新部署可直接使用 repo 內的 `Dockerfile` 和 `compose.yaml`。先依上方設定填好 `.env`，將 OAuth JSON 放在 repo 外的 `../v2-secrets/google-oauth.json`。其他位置可用 `GOOGLE_OAUTH_FILE` 指定。Bot 的 Google 帳號需要這份試算表的編輯權限。首次啟動會建立缺少的商品分頁及標題。
 
-```yaml
-name: shoppinglist
-services:
-  bot:
-    image: shoppinglist-bot
-    working_dir: /app
-    command: python -u bot.py
-    restart: unless-stopped
-    volumes:
-      - ./ShoppingList-Discord-Bot:/app:ro
-      - bot_state:/data
-      - ./v2-secrets/google-oauth.json:/run/secrets/google-oauth.json:ro
-    env_file: ./ShoppingList-Discord-Bot/.env
-    environment:
-      GOOGLE_CREDENTIALS: /run/secrets/google-oauth.json
-      LOCAL_VISION_URL: http://host.docker.internal:11434/v1
-      LOCAL_VISION_MODEL: qwen3-vl:8b-instruct
-      STATE_DIR: /data
-      PYTHONDONTWRITEBYTECODE: "1"
-      TZ: Asia/Taipei
-    extra_hosts: ["host.docker.internal:host-gateway"]
-volumes:
-  bot_state:
+```bash
+docker compose config --quiet
+docker compose up -d --build bot
+docker compose logs --tail=50 bot
 ```
 
-`SHEET_ID` 填入 bot 的 `.env`。OAuth 憑證檔由部署者提供，保存於 repo 外的 `v2-secrets` 目錄，權限為 `600`。
+既有主機請沿用原 Compose 專案與狀態 volume，同一個 Discord token 只啟動一個 bot。Bot 會先還原試算表，成功後才連接 Discord Gateway 接單。頻道成員可輸入 `購物說明`、`我的清單`、`查結算`。
+
 本地讀圖可連到 AI-Hotel 開發時使用的同一個 Ollama 與同一個模型。連線失敗、逾時或讀不完整時會改用 Groq，該次截圖會送至 Groq。
 
 啟動時會補齊固定 ID、結算紀錄與隱藏狀態分頁，並恢復已保存的結算。結算確認、追加、認領、改歸屬及結束認領會先保存帳本與完整狀態，再公布結果。

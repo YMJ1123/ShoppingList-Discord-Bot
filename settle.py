@@ -443,7 +443,7 @@ def rate_notes(units: list[dict], market=None) -> list[str]:
     return notes
 
 
-def render(state: dict, final: bool, mentions: dict | None = None) -> str:
+def render(state: dict, final: bool, mentions: dict | None = None, *, show_controls: bool = True) -> str:
     mentions = mentions or {}
     t = totals(state)
     payer = state["payer"]
@@ -483,7 +483,7 @@ def render(state: dict, final: bool, mentions: dict | None = None) -> str:
             lines.append("")
         lines += [f"❓ **{UNCLASSIFIED}　TWD {t['twd'][UNCLASSIFIED]:,}**（¥{t['cny'][UNCLASSIFIED]:.2f}）沒對到登記的人"]
         lines += item_lines(UNCLASSIFIED)
-        if final:
+        if final and show_controls:
             lines.append("　→ 是你的就回覆 `認領 編號`；幫別人認領用 `認領 編號 @某人`")
             closer = f"{payer} 或 {poster}" if poster else payer
             lines.append(f"　→ {closer} 按 🏁 結束認領，到時還沒人認領的算 {payer} 自己的")

@@ -52,8 +52,13 @@ class Sheets:
         return {"Authorization": f"Bearer {self.token}"}
 
     def _call(self, method: str, path: str, retry: bool = True, **kw):
+        refreshed = False
         for wait in (2, 5, 12, None):  # 每分鐘讀寫次數有上限，撞到就等一下再試
             r = requests.request(method, self.base + path, headers=self._headers(), timeout=30, **kw)
+            if r.status_code == 401 and not refreshed:
+                self.token_until = 0
+                refreshed = True
+                r = requests.request(method, self.base + path, headers=self._headers(), timeout=30, **kw)
             can_retry = r.status_code == 429 or (retry and r.status_code in (500, 502, 503))
             if not can_retry or wait is None:
                 break
@@ -100,9 +105,11 @@ class Store:
     def _text(v) -> str:
         return "" if v is None else str(v).strip()
 
-    def _read(self) -> dict:
+    def _read(self, grids=None) -> dict:
+        if grids is None:
+            grids = self.sheets.get([f"'{t}'!A1:Z" for t in TABS])
         out = {}
-        for tab, values in zip(TABS, self.sheets.get([f"'{t}'!A1:Z" for t in TABS])):
+        for tab, values in zip(TABS, grids):
             header = [self._text(h) for h in (values[0] if values else [])]
             col = {k: (header.index(title) if title in header else -1) for k, title in COL.items()}
             missing = [COL[key] for key in ("name", "spec", "url", "qty", "price", "buyer") if col[key] < 0]
@@ -139,16 +146,31 @@ class Store:
 
     def rows(self) -> list[dict]:
         """兩個分頁所有有商品名稱的列（含已結算的，由呼叫的人自己篩）。"""
-        return self._rows(self._read())
+        rows = self._rows(self._read())
+        if any(not row["id"] for row in rows):
+            self.ensure_layout()
+            rows = self._rows(self._read())
+        return rows
 
     # ------------------------------------------------------------ 準備表格
     def ensure_layout(self) -> list[str]:
         """補上需要的欄位和分頁，替沒有 ID 的列補 ID。可以重複執行。回傳做了哪些事。"""
         done = []
         gids = self.sheets.meta()
-        data = self._read()
+        missing_tabs = [tab for tab in TABS if tab not in gids]
+        if missing_tabs:
+            self.sheets.batch([{"addSheet": {"properties": {"title": tab}}} for tab in missing_tabs])
+            gids = self.sheets.meta()
+        # 初次使用或前一次建好分頁後中斷時，只初始化完全空白的商品分頁。
+        grids = self.sheets.get([f"'{tab}'!A1:Z" for tab in TABS])
+        updates = []
+        for index, (tab, grid) in enumerate(zip(TABS, grids)):
+            if not grid:
+                updates.append({"range": f"'{tab}'!A1", "values": [BASE_HEADER]})
+                grids[index] = [BASE_HEADER]
+        data = self._read(grids)
         self._rows(data)  # 已有 ID 重複時先回報，避免替其他列寫入一半才失敗
-        updates, reqs = [], []
+        reqs = []
         for tab, t in data.items():
             col, width = t["col"], t["width"]
             for key in ("batch", "id"):
@@ -170,6 +192,14 @@ class Store:
                     missing += 1
             if missing:
                 done.append(f"{tab} 替 {missing} 列補上 ID")
+        existing = [tab for tab in (LEDGER, STATE) if tab in gids]
+        if existing:
+            for tab, first in zip(existing, self.sheets.get([f"'{t}'!A1:Z1" for t in existing])):
+                header = LEDGER_HEADER if tab == LEDGER else STATE_HEADER
+                if not first:
+                    updates.append({"range": f"'{tab}'!A1", "values": [header]})
+                elif first[0][:len(header)] != header:
+                    raise SheetsError(f"分頁「{tab}」的標題與結算格式不符，請先核對")
         for title, header, hidden in ((LEDGER, LEDGER_HEADER, False), (STATE, STATE_HEADER, True)):
             if title not in gids:
                 props = {"title": title, "gridProperties": {"frozenRowCount": 1}}

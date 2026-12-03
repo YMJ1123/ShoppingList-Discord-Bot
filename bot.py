@@ -46,7 +46,7 @@ for part in ALLOWED_CHANNEL_IDS_RAW.split(","):
     try:
         ALLOWED_CHANNEL_IDS.add(int(part))
     except ValueError:
-        print(f"[WARN] 無法解析頻道 ID：{part!r}（已略過）")
+        raise ValueError(f"ALLOWED_CHANNEL_IDS 的頻道 ID 無效：{part!r}") from None
 
 # 抓第一個網址用的 regex（不吃空白、CJK 字元與全形標點——淘寶/京東分享文常把網址和中文擠在一起）
 URL_REGEX = re.compile(r"https?://[^\s　-〿一-鿿＀-￯「-』]+")
@@ -81,7 +81,7 @@ def safe_quantity(value) -> int:
     """把 LLM 回傳的數量安全轉成正整數，失敗一律回 1。"""
     try:
         qty = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 1
     return qty if qty > 0 else 1
 
@@ -115,7 +115,7 @@ class Reply:
 
 def _choice(n: int, row: dict) -> dict:
     return {"n": n, "id": row["id"], "sheet": row["tab"], "itemName": row["name"],
-            "spec": row["spec"], "qty": row["qty"], "url": row["url"]}
+            "spec": row["spec"], "qty": row["qty"], "url": row["url"], "batch": row["batch"]}
 
 
 def sheet_action(store: sheets.Store, p: dict) -> Reply:
@@ -142,6 +142,9 @@ def sheet_action(store: sheets.Store, p: dict) -> Reply:
         mine = [r for r in store.rows() if r["buyer"] == p["senderName"]]
         if p.get("rowId"):  # 使用者從選項裡選好的那一筆
             hits = [r for r in mine if r["id"] == p["rowId"]]
+            selected = p.get("choice")
+            if hits and selected and _choice(selected["n"], hits[0]) != selected:
+                hits = []
             status = "one" if hits else "changed"
         else:
             status, hits = shopping.find_delete_target(p.get("url", ""), p.get("itemName", ""), mine)
@@ -432,9 +435,9 @@ async def offer_delete_choices(message: discord.Message, choices: list[dict]):
         lines.append(f"{choice['n']}. 「{choice['itemName']}」{extra}{qty_text}")
     view = view_of(*[SLButton(f"刪除 {c['n']}", f"sl:del:{token}:{c['n']}", RED) for c in choices[:20]],
                    SLButton("都不要刪", f"sl:del:{token}:0", GREY))
-    prompt = await message.reply(
+    prompt = (await send_chunks(message,
         "你有好幾筆對得上，我先不刪。按下面的按鈕選一筆（也可以打「刪除 2」）：\n" + "\n".join(lines), view=view
-    )
+    ))[-1]
     async with delete_choice_lock(key):
         DELETE_CHOICES[key] = {
             "id": token,
@@ -455,6 +458,10 @@ async def confirm_delete_choice(message, number: int, expected_choice_id=None):
             DELETE_CHOICES.pop(key, None)
             await message.reply("這次的刪除選項已經過期，請重新說一次要刪什麼。")
             return
+        reference = getattr(message, "reference", None)
+        if reference and reference.message_id != pending["prompt_id"]:
+            await message.reply("請在最新的刪除選項上選擇。")
+            return
         choices = pending["choices"]
         if number == 0:
             DELETE_CHOICES.pop(key, None)
@@ -463,11 +470,11 @@ async def confirm_delete_choice(message, number: int, expected_choice_id=None):
         if not 1 <= number <= len(choices):
             await message.reply(f"請回 1 到 {len(choices)} 的編號。")
             return
-        choice_id, row_id = pending["id"], choices[number - 1]["id"]
-    await send_delete(message, "", "", message.content, row_id=row_id, choice_id=choice_id)
+        choice_id, choice = pending["id"], choices[number - 1]
+    await send_delete(message, "", "", message.content, choice=choice, choice_id=choice_id)
 
 
-async def send_delete(message, url: str, item_name: str, full_text: str, row_id: str = "", choice_id: int | None = None):
+async def send_delete(message, url: str, item_name: str, full_text: str, choice: dict | None = None, choice_id: str | None = None):
     """刪除並回覆結果。可用網址、商品名稱，或使用者從選項裡選好的列 ID。"""
     key = (message.channel.id, message.author.id)
     if choice_id is None:
@@ -475,8 +482,8 @@ async def send_delete(message, url: str, item_name: str, full_text: str, row_id:
         choice_id = pending["id"] if pending else None
     payload = {"action": "delete", "url": url, "itemName": item_name, "fullText": full_text,
                "senderId": str(message.author.id), "senderName": message.author.name}
-    if row_id:
-        payload["rowId"] = row_id
+    if choice:
+        payload.update(rowId=choice["id"], choice=choice)
 
     try:
         resp = await sheet_call(payload)
@@ -488,7 +495,7 @@ async def send_delete(message, url: str, item_name: str, full_text: str, row_id:
             return
         if resp.status_code == 404 and body.get("status") == "changed":
             _drop_delete_choice(key, choice_id)
-            await message.reply("你選的那一筆已經不在清單裡了（可能剛被刪掉），所以**沒有刪任何東西**。\n還要刪的話請重新說一次。")
+            await message.reply("你選的那一筆已被修改或刪除，所以**沒有刪任何東西**。\n還要刪的話請重新說一次。")
             return
 
         if resp.status_code == 200:
@@ -531,10 +538,10 @@ async def send_add(message, payload: dict):
         if resp.status_code == 409 and resp.json().get("status") == "duplicate":
             token = secrets.token_hex(8)
             had = "\n".join(f"・「{r['itemName']}」{'（' + r['spec'] + '）' if r['spec'] else ''} ×{r['qty']}" for r in resp.json()["rows"])
-            prompt = await message.reply(
+            prompt = (await send_chunks(message,
                 f"這件商品你已經登記過了：\n{had}\n還要再加一筆嗎？（想改數量的話，請先刪掉舊的再重新登記）",
                 view=view_of(SLButton("再加一筆", f"sl:dup:{token}:y", BLUE), SLButton("不用了", f"sl:dup:{token}:n", GREY)),
-            )
+            ))[-1]
             ADD_PENDING[token] = {"payload": payload, "user_id": message.author.id,
                                   "channel_id": message.channel.id, "prompt_id": prompt.id,
                                   "expires": time.monotonic() + ADD_PENDING_SECONDS}
@@ -1590,6 +1597,20 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
 
 @bot.event
+async def setup_hook():
+    # discord.py 在連上 Gateway 前呼叫一次，此時還不會收到指令或按鈕事件。
+    delay = 2
+    while True:
+        try:
+            await prepare_sheet()
+            return
+        except Exception as exc:
+            print(f"[ERROR] 表格初始化失敗，{delay} 秒後重試：{exc!r}")
+            await asyncio.sleep(delay)
+            delay = min(60, delay * 2)
+
+
+@bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     if ALLOWED_CHANNEL_IDS:
@@ -1599,7 +1620,6 @@ async def on_ready():
     print(f"LLM: Groq {GROQ_MODEL} ✓")
     reader = f"本地 {LOCAL_VISION_MODEL} @ {LOCAL_VISION_URL}（失敗退回 Groq {VISION_MODEL}）" if LOCAL_VISION_URL else f"Groq {VISION_MODEL}"
     print(f"結算: 讀圖 {reader}，已載入 {len(SETTLEMENTS)} 筆結算紀錄")
-    await prepare_sheet()
     await recover_commits()
     await recover_appends()
 
@@ -1648,31 +1668,28 @@ async def prepare_sheet():
     global _sheet_ready
     if _sheet_ready:
         return
-    try:
-        done = (await sheet_call({"action": "layout"})).json()["done"]
-        print("表格: " + ("、".join(done) if done else "欄位和分頁都齊全"))
-        saved = (await sheet_call({"action": "states"})).json()["states"]
-        restored = []
-        merged = dict(SETTLEMENTS)
-        for batch, state in saved.items():
-            local = merged.get(batch)
-            if local is None or int(state.get("_version", 0)) >= int(local.get("_version", 0)):
-                merged[batch] = state
-                restored.append(batch)
-        SETTLEMENTS.clear()
-        SETTLEMENTS.update(dict(sorted(merged.items())))
-        rows = (await sheet_call({"action": "all_rows"})).json()["rows"]
-        for batch, state in SETTLEMENTS.items():
-            migrate_row_ids(state, rows)
-            if saved.get(batch) == json.loads(_snapshot(state)):
-                _ledger_synced[batch] = _snapshot(state)
-        if restored:
-            print(f"結算: 從表格還原 {len(restored)} 筆結算紀錄")
-        _sheet_ready = True
-        save_settlements()
-        await sync_ledger(delay=0)
-    except Exception as e:
-        print("[ERROR] 表格準備失敗:", repr(e))
+    done = (await sheet_call({"action": "layout"})).json()["done"]
+    print("表格: " + ("、".join(done) if done else "欄位和分頁都齊全"))
+    saved = (await sheet_call({"action": "states"})).json()["states"]
+    restored = []
+    merged = dict(SETTLEMENTS)
+    for batch, state in saved.items():
+        local = merged.get(batch)
+        if local is None or int(state.get("_version", 0)) >= int(local.get("_version", 0)):
+            merged[batch] = state
+            restored.append(batch)
+    rows = (await sheet_call({"action": "all_rows"})).json()["rows"]
+    SETTLEMENTS.clear()
+    SETTLEMENTS.update(dict(sorted(merged.items())))
+    for batch, state in SETTLEMENTS.items():
+        migrate_row_ids(state, rows)
+        if saved.get(batch) == json.loads(_snapshot(state)):
+            _ledger_synced[batch] = _snapshot(state)
+    if restored:
+        print(f"結算: 從表格還原 {len(restored)} 筆結算紀錄")
+    _sheet_ready = True
+    save_settlements()
+    await sync_ledger(delay=0)
 
 
 async def recover_commits():
@@ -1731,6 +1748,57 @@ async def recover_appends():
 # -------------------------------------------------
 #  主訊息處理：買 / ~刪除 / 結算 / 認領
 # -------------------------------------------------
+QUICK_HELP = """**購物清單使用說明**
+`買 兩台白色風扇 購物連結` 登記淘寶或京東商品
+`我的清單` 查看自己尚未結算的商品
+`刪除電動牙刷` 或 `~刪除 購物連結` 刪除自己的登記
+`結算` 和訂單截圖一起傳出，下單人或代傳人核對後按 ✅
+公布後可按按鈕認領、改歸屬，或回覆原訊息附圖追加
+`查結算` 列出本頻道最近批次，`查結算 批次編號` 查看明細
+按 🏁 結束認領，剩餘商品歸下單人。"""
+
+
+async def show_shopping_list(message):
+    try:
+        rows = (await sheet_call({"action": "list"})).json()["rows"]
+    except Exception as exc:
+        print(f"[WARN] 查詢購物清單失敗：{exc!r}")
+        await message.reply("暫時讀不到購物清單，請稍後重試。")
+        return
+    lines = []
+    for row in rows:
+        if row["buyer"] == message.author.name:
+            spec = f"（{row['spec']}）" if row["spec"] else ""
+            lines.append(f"・{row['tab']}｜{row['name']}{spec} ×{row['qty']}")
+    await send_chunks(message, "**我的待結算商品**\n" + ("\n".join(lines) or "目前沒有待結算的商品。"))
+
+
+async def show_settlements(message, batch):
+    published = {k: v for k, v in SETTLEMENTS.items()
+                 if v["channel_id"] == message.channel.id and not v.get("commit_attempt")}
+    if batch:
+        state = published.get(batch)
+        if state is None:
+            text = "在這個頻道找不到該批次。"
+        elif state.get("closed"):
+            text = settle.render_closed(state)
+        else:
+            text = settle.render(state, final=True, show_controls=False)
+            if message.guild and state.get("message_ids"):
+                original = state["message_ids"][0]
+                text += f"\n原結算訊息：https://discord.com/channels/{message.guild.id}/{message.channel.id}/{original}"
+    else:
+        lines = []
+        for key in sorted(published, reverse=True)[:10]:
+            state = published[key]
+            status = "已結束" if state.get("closed") else "認領中"
+            amount = settle.totals(state)["total_twd"]
+            lines.append(f"`{key}`　{state['payer']}　TWD {amount:,}　{status}")
+        text = ("**最近結算**（用 `查結算 批次編號` 查看明細）\n" + "\n".join(lines)
+                if lines else "這個頻道還沒有已公布的結算。")
+    await send_chunks(message, text)
+
+
 @bot.event
 async def on_message(message: discord.Message):
     # 不處理任何 bot（包含自己），避免和其他 bot 互相觸發
@@ -1743,6 +1811,16 @@ async def on_message(message: discord.Message):
         return
 
     text = message.content.strip()
+    command = text.split(maxsplit=1)
+    if text in ("購物說明", "購物幫助"):
+        await message.reply(QUICK_HELP)
+        return
+    if text == "我的清單":
+        await show_shopping_list(message)
+        return
+    if command and command[0] == "查結算":
+        await show_settlements(message, command[1] if len(command) > 1 else "")
+        return
 
     # ============================================
     # 0) 結算（附下單截圖）／認領 unclassified 的商品

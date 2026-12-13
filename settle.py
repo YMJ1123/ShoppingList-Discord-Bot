@@ -46,10 +46,16 @@ def _number(value):
     """模型有時把數字寫成 "x1"、"¥9.8"、"9.80元"、"1,234"，取出裡面的數字；沒有數字回 None。"""
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    m = re.search(r"\d+(?:\.\d+)?", str(value or "").replace(",", ""))
-    return float(m.group()) if m else None
+    if isinstance(value, str):
+        match = re.search(r"[-−]?\s*\d+(?:\.\d+)?", value.replace(",", ""))
+        if not match or match.group().startswith(("-", "−")):
+            return None
+        value = match.group()
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
 
 
 def clean_shot(raw: dict) -> dict:
@@ -61,9 +67,9 @@ def clean_shot(raw: dict) -> dict:
             dropped += 1
             continue
         name = str(it.get("name") or "").strip()
-        qty = 1 if it.get("qty") in (None, "") else _number(it.get("qty"))
+        qty = 1.0 if it.get("qty") in (None, "") else _number(it.get("qty"))
         price = _number(it.get("paid_price"))
-        if name and qty and qty >= 1 and price and price > 0:
+        if name and qty and qty.is_integer() and price and round(price, 2) > 0 and math.isfinite(qty * price):
             items.append({"name": name, "spec": str(it.get("spec") or "").strip(), "qty": int(qty), "price": round(price, 2)})
         else:
             dropped += 1
@@ -303,8 +309,9 @@ def assign(units: list[dict], rows: list[dict], payload: list[dict], results: li
             it["rows"] = ids
             it["row_ids"] = [r.get("id", "") for r in matched]  # 表格上不會變的列 ID，寫回和改歸屬時用
             used.update(ids)
-            writes += [{"id": r.get("id", ""), "tab": r["tab"], "row": r["row"], "name": r["name"], "buyer": r["buyer"], "price": p}
-                       for r, p in zip(matched, prices)]
+            for row, price in zip(matched, prices):
+                snapshot = {key: row[key] for key in ("tab", "row", "name", "buyer", "spec", "qty", "url") if key in row}
+                writes.append({**snapshot, "id": row.get("id", ""), "price": price})
     return writes, notes
 
 

@@ -149,8 +149,8 @@ check("逾時 → 告知請求已送出、可能已經寫入",
       "新增請求已送出，但 Google 表格太久沒回應 ⏱️\n這筆**可能已經寫進表格**，請先看一下清單，沒有再重送一次。")
 check("刪除逾時 → 講的是「可能已經刪掉」",
       "可能已經從表格刪掉" in bot.sheet_failure_reply("刪除", "從表格刪掉", requests.exceptions.ReadTimeout()), True)
-check("其他錯誤 → 請他看 log，不說「可能已經」",
-      bot.sheet_failure_reply("新增", "寫進表格", requests.exceptions.ConnectionError()), "新增時我撞牆了 QQ 請幫我看一下 log")
+check("連線中斷提示先查清單，避免誤重送",
+      "請先查看清單" in bot.sheet_failure_reply("新增", "寫進表格", requests.exceptions.ConnectionError()), True)
 
 print("\n結算：觸發關鍵字")
 
@@ -335,11 +335,11 @@ async def basic():
     await react("✅", AMY, d)
     batch = settle_calls()[0]["batch"]
     check("下單人按 ✅ → 把對到的列寫回表格", settle_calls()[0],
-          {"action": "settle", "batch": batch, "rows": [{"id": "", "tab": "淘寶", "row": 2, "name": "小米風扇落地扇", "buyer": "bob", "price": 100.0}]})
+          {"action": "settle", "batch": batch, "rows": [{"id": "", "tab": "淘寶", "row": 2, "name": "小米風扇落地扇", "buyer": "bob", "spec": "白色", "qty": 1, "url": "", "price": 100.0}]})
     f = published()[-1]
     check("正式結果 @ 下單人、有每人金額", (f.content.split("\n")[0], "**bob　TWD 495**" in f.content, "unclassified　TWD 495" in f.content),
           (f"🧾 **結算 {batch}**｜請轉帳給 <@100>", True, True))
-    check("正式結果只 ping 人", f.kw["allowed_mentions"].to_dict()["parse"], ["users"])
+    check("正式結果只通知已辨識的結算成員", f.kw["allowed_mentions"].to_dict(), {"parse": [], "users": [AMY.id]})
     check("結算留下紀錄、草稿收掉", (list(bot.SETTLEMENTS), bot.SETTLEMENTS[batch]["message_ids"], bot.PENDING), ([batch], [f.id], {}))
     await react("✅", AMY, d)
     check("再按一次 ✅ 不會重寫", len(settle_calls()), 1)
@@ -499,6 +499,8 @@ shot, calls = vision2(local=[EMPTY, EMPTY], groq=[PENCIL])
 check("本地兩次都沒讀到商品 → 交給 Groq 再讀", ([it["price"] for it in shot["items"]], calls), ([9.8], ["local", "local", "groq"]))
 check("本地只是讀不好、不是壞掉 → 下一張還是先試本地", bot.local_vision_down_until, 0.0)
 PARTIAL = {"items": [{"name": "甲", "qty": 1, "paid_price": 10}, {"name": "乙", "qty": 1, "paid_price": "?"}], "total_twd": 60}
+shot, calls = vision2(local=[PARTIAL, PARTIAL], groq=[ConnectionError("offline")])
+check("雲端離線仍保留本地已辨識商品與警告", (len(shot["items"]), shot["dropped"]), (1, 1))
 shot, calls = vision2(local=[PARTIAL, PARTIAL], groq=[{"items": []}, {"items": []}])
 check("Groq 讀得更差 → 留本地讀到的", ([it["name"] for it in shot["items"]], shot["dropped"]), (["甲"], 1))
 bot.local_vision_client, bot.local_vision_down_until = None, 0.0
@@ -733,7 +735,7 @@ check("下單人按 🏁 → 公布最終金額", [m.content for m in out],
       [f"🏁 **結算 {batch} 結束認領**｜請轉帳給 <@100>\n\n"
        "**bob　TWD 495**\n　#1 小米風扇 ×1　¥100.00\n\n"
        "下單人自己的 TWD 495 不用轉，含沒人認領的 #2\n　#2 神秘商品 ×2　¥100.00"])
-check("回覆在被按的那則訊息底下，而且只 ping 人", (out[0].kw["reference"].message_id, out[0].kw["allowed_mentions"].to_dict()["parse"]), (final_id, ["users"]))
+check("結束認領只通知已辨識的結算成員", (out[0].kw["reference"].message_id, out[0].kw["allowed_mentions"].to_dict()), (final_id, {"parse": [], "users": [AMY.id]}))
 check("沒人領的算給下單人，總額不變", bot.settle.totals(state)["twd"], {"bob": 495, "amy": 495})
 check("再按一次不會重發", press("🏁", AMY, final_id), [])
 check("結束後回覆那則訊息認領 → 拒絕", run_claim(CAROL, "認領 2", reply_to=final_id), f"結算 {batch} 已經結束認領了，有問題請直接找下單的人")
@@ -882,7 +884,7 @@ async def append_matched():
     bot.sheet_call = changed_sheet
     await send(AMY, "", [EARBUDS], reply_to=state["message_ids"][0])
     await react("✅", AMY, append_draft())
-    check("追加配對的新列用原 batch 寫回", settle_calls()[-1], {"action": "settle", "batch": batch, "rows": [{"id": "", "tab": "淘寶", "row": 3, "name": "藍牙耳機", "buyer": "carol", "price": 30.0}]})
+    check("追加配對的新列用原 batch 寫回", settle_calls()[-1], {"action": "settle", "batch": batch, "rows": [{"id": "", "tab": "淘寶", "row": 3, "name": "藍牙耳機", "buyer": "carol", "spec": "", "qty": 1, "url": "", "price": 30.0}]})
     check("追加只回寫新列，舊列維持原價", len(settle_calls()), 2)
     check("新增配對人取得新增金額", bot.settle.totals(bot.SETTLEMENTS[batch])["twd"], {"bob": 495, "unclassified": 495, "carol": 150})
 
@@ -2015,6 +2017,10 @@ async def prepare_sheet_prefers_newer_cloud_state():
         check("重啟以較新版雲端狀態蓋過過時本機快取", (restored["_version"], bot.settle.find_item(restored, 2)[1]["shares"]),
               (4, [{"owner": "carol", "cny": 100.0}]))
         check("較舊的本機狀態不會反向覆寫雲端", writes, [])
+        bot._sheet_ready = False
+        restored["message_ids"].append(987654321)
+        await bot.prepare_sheet()
+        check("重啟會補同步本機新公布的訊息 ID", writes[-1]["state"]["message_ids"], remote["message_ids"] + [987654321])
     finally:
         await stop_test_ledger_sync()
 
@@ -2028,6 +2034,9 @@ async def background_ledger_retries_transient_failure():
     batch = state["batch"]
     bot.LEDGER_SYNC, bot._sheet_ready = True, False
     bot._ledger_synced.clear()
+    other = copy_state(state)
+    other["batch"] = "B02"
+    bot.SETTLEMENTS["B02"] = other
     previous_retry = getattr(bot, "LEDGER_RETRY_SECONDS", 5)
     bot.LEDGER_RETRY_SECONDS = 0
     attempts = []
@@ -2043,8 +2052,8 @@ async def background_ledger_retries_transient_failure():
     bot.sheet_call = transient_cloud
     try:
         await bot.sync_ledger(delay=0)
-        check("背景帳本同步會自行重試暫時連線錯誤", len(attempts), 2)
-        check("背景同步重試保留原批次及正確版本", ([p["batch"] for p in attempts], state["_version"]), ([batch, batch], 1))
+        check("背景帳本同步會自行重試暫時連線錯誤", len(attempts), 3)
+        check("背景同步重試保留原批次及正確版本", ([p["batch"] for p in attempts], state["_version"]), ([batch, "B02", batch], 1))
         check("背景重試成功後才標記為已同步", bot._ledger_synced[batch], bot._snapshot(state))
     finally:
         bot.LEDGER_RETRY_SECONDS = previous_retry
@@ -2458,5 +2467,67 @@ selected = bot._choice(1, row)
 selection_store = SimpleNamespace(rows=lambda: [dict(row, qty=2)])
 changed = bot.sheet_action(selection_store, {"action": "delete", "senderName": "bob", "rowId": "stable", "choice": selected})
 check("多筆刪除核對顯示給使用者時的數量", changed.json()["status"], "changed")
+
+
+settled_row = dict(row, batch="B01", buyer="amy", name="小米風扇")
+selection_store = SimpleNamespace(rows=lambda: [settled_row, dict(settled_row, batch="", id="2", name="小米風扇套")])
+locked = bot.sheet_action(selection_store, {"action": "delete", "senderName": "amy", "itemName": "小米風扇"})
+check("已結算的精確命中不能退回模糊刪除其他商品", locked.json()["status"], "settled")
+
+
+async def large_order_and_repost():
+    stub(sheet=[])
+    shot = order([(f"測試商品{i}", 1, 1.0) for i in range(27)], 2700)
+    await send(AMY, "結算", [shot])
+    draft = bot.PENDING[(CHAN.id, AMY.id)]["drafts"][-1]
+    await component(AMY, draft, "sl:draft:ok")
+    state = next(iter(bot.SETTLEMENTS.values()))
+    batch = state["batch"]
+    msg = await CHAN.fetch_message(state["message_ids"][-1])
+    first = await component(CAROL, msg, f"sl:claim:{batch}")
+    parts = first.response.events[0]["view"].to_components()
+    check("第一頁符合選單上限", len(parts[0]["components"][0]["options"]), 25)
+    next_id = parts[1]["components"][0]["custom_id"]
+    page = await component(CAROL, msg, next_id)
+    event = page.response.events[0]
+    check("換頁保留原編號", (event["kind"], [o.value for o in event["view"].children[0].item.options]), ("edit", ["26", "27"]))
+    denied = await component(CAROL, msg, f"sl:re:{batch}:1")
+    check("翻頁不能跳過改歸屬權限", "只有下單人" in denied.response.events[0]["content"], True)
+    page = await component(AMY, msg, f"sl:re:{batch}:1")
+    check("改歸屬第二頁可選最後一件", page.response.events[0]["view"].children[0].item.options[-1].value, "27")
+    await component(CAROL, msg, f"sls:claim:{batch}", ["27"])
+    check("跨頁認領對到正確商品", bot.settle.find_item(state, 27)[1]["shares"][0]["owner"], CAROL.name)
+    await send(BOB, f"補發結算 {batch}")
+    check("限制補發者身分", "只有下單人" in SENT[-1].content, True)
+    before = len(CALLS)
+    await send(AMY, "補發結算", reply_to=msg.id)
+    check("補發不重結算且保留按鈕及回覆入口", (len(CALLS), bool(SENT[-1].buttons), SENT[-1].id in state["message_ids"]), (before, True, True))
+    check("補發不再標記成員", SENT[-1].kw["allowed_mentions"].to_dict()["parse"], [])
+    bot.settle.close(state)
+    await send(AMY, f"補發結算 {batch}")
+    check("已關閉的結算補發不重開", (SENT[-1].buttons, state["closed"]), ([], True))
+
+
+async def concurrent_delete():
+    stub()
+    choices = [dict(n=i, id=str(i), itemName="牙刷", spec=str(i), qty=1) for i in (1, 2)]
+    await bot.offer_delete_choices(FakeMsg(AMY, CHAN), choices)
+    token = bot.DELETE_CHOICES[(CHAN.id, AMY.id)]["id"]
+    prompt = SENT[-1]
+    calls = []
+
+    async def delayed(payload):
+        calls.append(payload)
+        await asyncio.sleep(0)
+        return FakeResp(200, {"status": "deleted", "itemName": "牙刷"})
+
+    bot.sheet_call = delayed
+    await asyncio.gather(*(component(AMY, prompt, f"sl:del:{token}:{n}") for n in (1, 2)))
+    check("同時點選兩個不同選項只執行一次", len(calls), 1)
+
+
+asyncio.run(large_order_and_repost())
+asyncio.run(concurrent_delete())
+
 
 print(f"\n全部 {PASSED} 項測試通過 ✓\n")

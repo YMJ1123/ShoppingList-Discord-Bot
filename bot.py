@@ -129,13 +129,12 @@ def sheet_action(store: sheets.Store, p: dict) -> Reply:
         return Reply(200, {"status": "ok", "rows": open_rows, "settled": len(rows) - len(open_rows)})
 
     if action == "add":
-        mine = [r for r in store.rows() if r["buyer"] == p["senderName"]]
-        dups = shopping.find_duplicates(p["url"], mine)
-        if dups and not p.get("force"):
-            return Reply(409, {"status": "duplicate", "rows": [_choice(i, r) for i, r in enumerate(dups, 1)]})
         tab = shopping.platform(p.get("shareText", ""), p["url"])
-        row = store.add(tab, {"name": p["itemName"], "spec": p.get("modelSpec", ""), "url": p["url"],
-                              "qty": p.get("quantity", 1), "buyer": p["senderName"]})
+        item = {"name": p["itemName"], "spec": p.get("modelSpec", ""), "url": p["url"],
+                "qty": p.get("quantity", 1), "buyer": p["senderName"]}
+        row, dups = store.add_checked(tab, item, force=p.get("force", False))
+        if dups:
+            return Reply(409, {"status": "duplicate", "rows": [_choice(i, r) for i, r in enumerate(dups, 1)]})
         return Reply(200, {"status": "added", "id": row["id"], "sheet": tab})
 
     if action == "delete":
@@ -148,6 +147,11 @@ def sheet_action(store: sheets.Store, p: dict) -> Reply:
             status = "one" if hits else "changed"
         else:
             status, hits = shopping.find_delete_target(p.get("url", ""), p.get("itemName", ""), mine)
+        # 先比對完整歷史，再排除已結算項目，避免同名或模糊比對誤刪另一筆。
+        if hits:
+            hits = [r for r in hits if not r["batch"]]
+            if not hits:
+                return Reply(409, {"status": "settled"})
         if status == "one":
             gone = store.delete(hits[0]["id"], expected_buyer=p["senderName"], expected=hits[0])
             if gone is not None:
@@ -185,17 +189,25 @@ def sheet_action(store: sheets.Store, p: dict) -> Reply:
 
 async def sheet_call(payload: dict) -> Reply:
     async with SHEET_LOCK:
-        return await asyncio.to_thread(sheet_action, get_store(), payload)
+        work = asyncio.create_task(asyncio.to_thread(sheet_action, get_store(), payload))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            # 執行緒仍會繼續寫表，完成後才讓下一筆取得鎖。
+            await asyncio.gather(work, return_exceptions=True)
+            raise
 
 
 def sheet_failure_reply(verb: str, done: str, err: Exception) -> str:
     """回應逾時不等於失敗：請求可能已經送到 Google，這筆也許已經寫進去了。"""
-    if isinstance(err, requests.exceptions.Timeout):
+    if isinstance(err, requests.Timeout):
         return (
             f"{verb}請求已送出，但 Google 表格太久沒回應 ⏱️\n"
             f"這筆**可能已經{done}**，請先看一下清單，沒有再重送一次。"
         )
-    return f"{verb}時我撞牆了 QQ 請幫我看一下 log"
+    if isinstance(err, requests.ConnectionError):
+        return f"連線中斷，無法確認是否已經{done}。請先查看清單，再決定是否重試。"
+    return f"{verb}失敗，請稍後再試。若問題持續，請聯絡管理者檢查表格。"
 
 # -------------------------------------------------
 #  初始化 Groq（OpenAI 相容 API）
@@ -275,6 +287,8 @@ async def parse_with_llm(message_content: str) -> dict | None:
             )
             raw_text = response.choices[0].message.content.strip()
             parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                return None
 
             action = str(parsed.get("action", "")).lower()
             if action not in VALID_ACTIONS:
@@ -282,15 +296,14 @@ async def parse_with_llm(message_content: str) -> dict | None:
 
             return {
                 "action": action,
-                "itemName": str(parsed.get("itemName", "")),
+                "itemName": str(parsed.get("itemName") or "").strip(),
                 "quantity": safe_quantity(parsed.get("quantity")),
-                "modelSpec": str(parsed.get("modelSpec", "")),
-                "url": str(parsed.get("url", "")),
+                "modelSpec": str(parsed.get("modelSpec") or "").strip(),
+                "url": str(parsed.get("url") or "").strip(),
             }
 
         except json.JSONDecodeError as e:
             print(f"[ERROR] LLM 回傳的不是有效 JSON: {e}")
-            print(f"[ERROR] 原始回傳: {raw_text!r}")
             return None
 
         except RateLimitError:
@@ -315,7 +328,7 @@ async def parse_with_llm(message_content: str) -> dict | None:
 intents = discord.Intents.default()
 intents.message_content = True  # 一定要開，不然讀不到訊息內容
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents, allowed_mentions=discord.AllowedMentions.none())
 
 
 # -------------------------------------------------
@@ -471,6 +484,7 @@ async def confirm_delete_choice(message, number: int, expected_choice_id=None):
             await message.reply(f"請回 1 到 {len(choices)} 的編號。")
             return
         choice_id, choice = pending["id"], choices[number - 1]
+        DELETE_CHOICES.pop(key)
     await send_delete(message, "", "", message.content, choice=choice, choice_id=choice_id)
 
 
@@ -488,10 +502,14 @@ async def send_delete(message, url: str, item_name: str, full_text: str, choice:
     try:
         resp = await sheet_call(payload)
         body = resp.json() or {}
-        print("DELETE:", resp.status_code, resp.text[:200])
+        print("DELETE:", resp.status_code, body.get("status"))
 
         if resp.status_code == 404 and body.get("status") == "choose" and body.get("choices"):
             await offer_delete_choices(message, body["choices"])
+            return
+        if resp.status_code == 409 and body.get("status") == "settled":
+            _drop_delete_choice(key, choice_id)
+            await message.reply("這件商品已經結算，沒有刪除。若歸屬有誤，請找下單人或代傳人更正。")
             return
         if resp.status_code == 404 and body.get("status") == "changed":
             _drop_delete_choice(key, choice_id)
@@ -534,8 +552,11 @@ async def send_add(message, payload: dict):
     """寫進清單並回覆。同一個人已經登記過同一件商品（還沒結算）時先問要不要再加一筆。"""
     try:
         resp = await sheet_call(payload)
-        print("ADD:", resp.status_code, resp.text[:200])
+        print("ADD:", resp.status_code, resp.json().get("status"))
         if resp.status_code == 409 and resp.json().get("status") == "duplicate":
+            for old_token, pending in list(ADD_PENDING.items()):
+                if pending["expires"] <= time.monotonic():
+                    ADD_PENDING.pop(old_token)
             token = secrets.token_hex(8)
             had = "\n".join(f"・「{r['itemName']}」{'（' + r['spec'] + '）' if r['spec'] else ''} ×{r['qty']}" for r in resp.json()["rows"])
             prompt = (await send_chunks(message,
@@ -546,7 +567,7 @@ async def send_add(message, payload: dict):
                                   "channel_id": message.channel.id, "prompt_id": prompt.id,
                                   "expires": time.monotonic() + ADD_PENDING_SECONDS}
         elif resp.ok:
-            await message.reply(added_text(payload))
+            await send_chunks(message, added_text(payload))
         else:
             await message.reply("新增失敗 QQ 表格那邊出錯了，請稍後再試。")
     except Exception as e:
@@ -642,7 +663,7 @@ def schedule_ledger_sync():
 async def sync_ledger(delay: float | None = None):
     """把有變動的結算寫進表格的「結算紀錄」分頁（給人看）和隱藏的狀態分頁（主機壞了可以還原）。
 
-    寫不進去只記 log，不影響 Discord 上的操作；下次有變動時會再試。
+    一批失敗時繼續同步其他批次，整輪完成後再等候重試。
     """
     if not LEDGER_SYNC:
         return
@@ -653,6 +674,7 @@ async def sync_ledger(delay: float | None = None):
                  if b in _ledger_uncertain or _ledger_synced.get(b) != _snapshot(s)]
         if not dirty:
             return
+        failed = False
         for batch, state in dirty:
             try:
                 async with settlement_lock(batch):
@@ -665,9 +687,10 @@ async def sync_ledger(delay: float | None = None):
                     save_settlements()
             except Exception as e:
                 print(f"[WARN] 結算 {batch} 寫不進表格的結算紀錄:", repr(e))
-                await asyncio.sleep(retry_wait)
-                retry_wait = min(60, retry_wait * 2)
-                break
+                failed = True
+        if failed:
+            await asyncio.sleep(retry_wait)
+            retry_wait = min(60, retry_wait * 2)
 
 
 async def reconcile_settlement(proposed: dict) -> bool:
@@ -747,6 +770,7 @@ def save_settlements():
         return True
     try:
         tmp = Path(STATE_DIR) / "settlements.json.tmp"
+        tmp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp.write_text(json.dumps(SETTLEMENTS, ensure_ascii=False), encoding="utf-8")
         tmp.replace(Path(STATE_DIR) / "settlements.json")
         return True
@@ -821,7 +845,13 @@ async def read_screenshot(data: bytes, mime: str) -> dict:
                 return local
             print("[WARN] 本地讀圖讀不完整，改用 Groq 再讀一次")
     started = time.monotonic()
-    remote = await _read_with(groq_client, VISION_MODEL, url)
+    try:
+        remote = await _read_with(groq_client, VISION_MODEL, url)
+    except Exception as exc:
+        if not local or not local["items"]:
+            raise
+        print(f"[WARN] Groq 讀圖失敗（{type(exc).__name__}），保留本地結果及漏讀警告")
+        return local
     print(f"讀圖: Groq {VISION_MODEL} {time.monotonic() - started:.1f}s")
     return remote if local is None or _seen(remote) > _seen(local) else local
 
@@ -950,6 +980,18 @@ async def send_chunks(target, text: str, ping=False, register: dict | None = Non
             register["message_ids"].append(message.id)
             save_settlements()
     return sent
+
+
+def settlement_recipients(state: dict, names=None):
+    """只准通知實際結算成員，避免商品名稱裡的 @ 提及其他人。"""
+    if names is None:
+        names = set(settle.totals(state)["twd"]) | {state["payer"]}
+    ids = set()
+    for name in names:
+        match = re.fullmatch(r"<@!?(\d+)>", state["mentions"].get(name) or "")
+        if match:
+            ids.add(int(match[1]))
+    return [discord.Object(id=uid) for uid in sorted(ids)]
 
 
 async def member_mentions(guild, state: dict) -> dict:
@@ -1180,13 +1222,12 @@ async def confirm_append(key: tuple, session: dict):
         try:
             state["mentions"].update(await member_mentions(session["guild"], state))
             changed = settle.changed_owners(before, state)
-            people = [discord.Object(id=int(mention[2:-1].lstrip("!")))
-                      for name in changed if (mention := state["mentions"].get(name, "")).startswith("<@")]
+            people = settlement_recipients(state, changed)
             text = settle.render_append_result(before, state, added)
             await send_chunks(prompt, text, ping=people, register=state, view=settlement_view(state))
         except Exception as e:
             print(f"[ERROR] 結算 {state['batch']} 已追加，但通知送不出去:", repr(e))
-            await prompt.reply("追加已完成並存檔，但更新金額的通知送出失敗，請查看 bot log。")
+            await prompt.reply(f"追加已存檔，通知傳送失敗。請用 `補發結算 {state['batch']}` 重貼明細。")
 
 
 async def confirm_draft(key: tuple, session: dict, message_id: int, ok: bool):
@@ -1260,8 +1301,12 @@ async def confirm_draft(key: tuple, session: dict, message_id: int, ok: bool):
         SETTLEMENTS[state["batch"]] = state
         save_settlements()
         discard_draft(key, session)
-        await send_chunks(prompt, settle.render(state, final=True, mentions=state["mentions"]),
-                          ping=True, register=state, view=settlement_view(state))
+        try:
+            await send_chunks(prompt, settle.render(state, final=True, mentions=state["mentions"]),
+                              ping=settlement_recipients(state), register=state, view=settlement_view(state))
+        except discord.HTTPException as error:
+            print(f"[ERROR] 結算 {state['batch']} 已存檔，公布失敗：{error!r}")
+            await prompt.reply(f"結算已存檔，通知傳送失敗。請用 `補發結算 {state['batch']}` 重貼明細。")
 
 
 def claim_numbers(text: str) -> list[int]:
@@ -1352,14 +1397,8 @@ async def handle_claim(message: discord.Message, nos: list[int]):
 
     for i, (batch, done) in enumerate(claimed.items()):
         state = SETTLEMENTS[batch]
-        chunks = settle.split_message(claim_message(state, done, target, failed if i == len(claimed) - 1 else []))
-        reply = await message.reply(chunks[0], allowed_mentions=discord.AllowedMentions(users=[target]),
-                                    **({"view": settlement_view(state)} if len(chunks) == 1 else {}))
-        for j, chunk in enumerate(chunks[1:], 2):
-            reply = await message.channel.send(chunk, allowed_mentions=discord.AllowedMentions.none(),
-                                               **({"view": settlement_view(state)} if j == len(chunks) else {}))
-        state["message_ids"].append(reply.id)  # 回覆這則也能找到同一次結算
-    save_settlements()
+        text = claim_message(state, done, target, failed if i == len(claimed) - 1 else [])
+        await send_chunks(message, text, ping=[target], register=state, view=settlement_view(state))
 
 
 # -------------------------------------------------
@@ -1417,11 +1456,8 @@ async def handle_reassign(message: discord.Message, nos: list[int]):
         await message.reply("要改給誰？請打 `改 3 @某人`（可以一次改好幾件：`改 3 5 @某人`）。")
         return
     ok, text = await apply_reassign(state, nos, target)
-    reply = await message.reply(text, allowed_mentions=discord.AllowedMentions(users=[target]),
-                                **({"view": settlement_view(state)} if ok else {}))
-    if ok:
-        state["message_ids"].append(reply.id)
-        save_settlements()
+    await send_chunks(message, text, ping=[target], register=state if ok else None,
+                      view=settlement_view(state) if ok else None)
 
 
 async def close_settlement(state: dict, channel, ref_message_id: int) -> str:
@@ -1442,11 +1478,13 @@ async def close_settlement(state: dict, channel, ref_message_id: int) -> str:
         save_settlements()
         try:
             ref = discord.MessageReference(message_id=ref_message_id, channel_id=channel.id, fail_if_not_exists=False)
-            allowed = discord.AllowedMentions(everyone=False, roles=False, users=True)
+            allowed = discord.AllowedMentions(everyone=False, roles=False, users=settlement_recipients(state),
+                                              replied_user=False)
             for i, chunk in enumerate(settle.split_message(settle.render_closed(state, state["mentions"]))):
                 await channel.send(chunk, reference=ref if i == 0 else None, allowed_mentions=allowed)
         except Exception as e:
             print(f"[ERROR] 結算 {state['batch']} 已結束認領，但公布訊息送不出去:", repr(e))
+            return f"結算已結束，通知傳送失敗。請用 `補發結算 {state['batch']}` 重貼明細。"
     return ""
 
 
@@ -1457,9 +1495,47 @@ def _option(item: dict, description: str) -> discord.SelectOption:
     return discord.SelectOption(label=f"#{item['no']} {item['name']}"[:100], value=str(item["no"]), description=description[:100])
 
 
+async def show_item_page(interaction, state, kind, page=None):
+    claiming = kind == "claim"
+    entries = [(it, unit["rate"]) for unit in state["units"] for it in unit["items"]
+               if not claiming or settle.is_unclassified(it)]
+    if not entries:
+        await ephemeral(interaction, "已經沒有待認領的商品了。")
+        return
+    pages = (len(entries) + 24) // 25
+    current = min(max(page or 0, 0), pages - 1)
+    options = []
+    for item, rate in entries[current * 25:(current + 1) * 25]:
+        if claiming:
+            description = f"×{item['qty']}　¥{item['line']:.2f} ≈ TWD {item['line'] * rate:,.0f}"
+        else:
+            owners = ["沒人認領" if share["owner"] == settle.UNCLASSIFIED else share["owner"]
+                      for share in item["shares"]]
+            description = "目前：" + "、".join(owners)
+        options.append(_option(item, description))
+    key = f"{kind}:{state['batch']}"
+    menu = SLSelect(f"sls:{key}", options, "選你的商品" if claiming else "選商品",
+                    max_values=len(options) if claiming else min(10, len(options)))
+    controls = [menu]
+    if current:
+        controls.append(SLButton("上一頁", f"sl:{key}:{current-1}", GREY))
+    if current + 1 < pages:
+        controls.append(SLButton("下一頁", f"sl:{key}:{current+1}", GREY))
+    prompt = "選出你的商品，可以一次選好幾件。" if claiming else "要改哪幾件？"
+    if pages > 1:
+        prompt += f" 第 {current+1}/{pages} 頁，每次選取同一頁的商品。"
+    if page is None:
+        await ephemeral(interaction, prompt, view_of(*controls))
+    else:
+        await interaction.response.edit_message(content=prompt, view=view_of(*controls))
+
+
 async def on_component(interaction, custom_id: str, values: list):
     prefix, kind, *args = custom_id.split(":")
     user, msg = interaction.user, interaction.message
+    if ALLOWED_CHANNEL_IDS and interaction.channel.id not in ALLOWED_CHANNEL_IDS:
+        await ephemeral(interaction, "這個頻道已停用購物功能。")
+        return
 
     if kind == "draft":
         hit = next(((k, v) for k, v in PENDING.items() if v["drafts"] and v["drafts"][-1].id == msg.id), None)
@@ -1495,7 +1571,7 @@ async def on_component(interaction, custom_id: str, values: list):
             ADD_PENDING.pop(args[0])
             await interaction.response.defer()
             if args[1] == "y":
-                await send_add(SimpleNamespace(author=user, reply=msg.reply), {**pending["payload"], "force": True})
+                await send_add(SimpleNamespace(author=user, channel=interaction.channel, reply=msg.reply), {**pending["payload"], "force": True})
             else:
                 await msg.reply("好，沒有重複登記。")
         return
@@ -1512,19 +1588,14 @@ async def on_component(interaction, custom_id: str, values: list):
         await ephemeral(interaction, "這筆結算正在完成表格回寫，請稍後再操作。")
         return
     batch = state["batch"]
-    rate_of = {it["no"]: u["rate"] for u in state["units"] for it in u["items"]}
-    all_items = [it for u in state["units"] for it in u["items"]]
-
-    if kind == "claim" and prefix == "sl":
-        mine = [it for it in all_items if settle.is_unclassified(it)]
-        if not mine:
-            await ephemeral(interaction, "已經沒有待認領的商品了。")
+    if kind in ("claim", "re") and prefix == "sl":
+        if kind == "re" and not can_manage(state, user.id):
+            await ephemeral(interaction, f"只有下單人（{state['payer']}）或代傳的人可以改歸屬。")
             return
-        options = [_option(it, f"×{it['qty']}　¥{it['line']:.2f} ≈ TWD {it['line'] * rate_of[it['no']]:,.0f}") for it in mine[:25]]
-        more = "\n（只列出前 25 件，其他請打 `認領 編號`）" if len(mine) > 25 else ""
-        await ephemeral(interaction, f"選出你的商品，可以一次選好幾件：{more}",
-                        view_of(SLSelect(f"sls:claim:{batch}", options, "選你的商品", max_values=len(options))))
-    elif kind == "claim":
+        await show_item_page(interaction, state, kind, int(args[1]) if len(args) > 1 else None)
+        return
+
+    if kind == "claim":
         await interaction.response.defer()
         claimed, failed = await apply_claims([state], state, [int(v) for v in values], user)
         if not claimed:
@@ -1537,12 +1608,6 @@ async def on_component(interaction, custom_id: str, values: list):
     elif kind == "re":
         if not can_manage(state, user.id):
             await ephemeral(interaction, f"只有下單人（{state['payer']}）或代傳的人可以改歸屬。")
-        elif prefix == "sl":
-            who = lambda it: "、".join("沒人認領" if x["owner"] == settle.UNCLASSIFIED else x["owner"] for x in it["shares"])
-            options = [_option(it, f"目前：{who(it)}") for it in all_items[:25]]
-            more = "\n（只列出前 25 件，其他請打 `改 編號 @某人`）" if len(all_items) > 25 else ""
-            await ephemeral(interaction, f"要改哪幾件？{more}",
-                            view_of(SLSelect(f"sls:re:{batch}", options, "選商品", max_values=min(10, len(options)))))
         elif prefix == "sls":
             picked = "、".join(f"#{v}" for v in values)
             await interaction.response.edit_message(
@@ -1572,6 +1637,8 @@ async def on_component(interaction, custom_id: str, values: list):
 @bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     """主要的操作方式是按鈕。手動加表情也還是有效：草稿上的 ✅／❌、結算訊息上的 🏁。"""
+    if ALLOWED_CHANNEL_IDS and payload.channel_id not in ALLOWED_CHANNEL_IDS:
+        return
     emoji = str(payload.emoji)
     if bot.user and payload.user_id == bot.user.id:
         return
@@ -1585,14 +1652,14 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if emoji != CLOSE_EMOJI:
         return
     state = next((s for s in SETTLEMENTS.values() if payload.message_id in s["message_ids"]), None)
-    if state is None or state.get("closed"):
+    if state is None or state["channel_id"] != payload.channel_id or state.get("closed"):
         return
     if payload.user_id not in (state["payer_id"], state.get("poster_id", state["payer_id"])):
         return
 
     channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
     reason = await close_settlement(state, channel, payload.message_id)
-    if reason and not state.get("closed"):
+    if reason and (not state.get("closed") or "補發結算" in reason):
         await channel.send(reason)
 
 
@@ -1676,6 +1743,10 @@ async def prepare_sheet():
     for batch, state in saved.items():
         local = merged.get(batch)
         if local is None or int(state.get("_version", 0)) >= int(local.get("_version", 0)):
+            # 公布後訊息 ID 先寫本機，雲端可能還沒收到最後一輪同步。
+            if local and state.get("channel_id") == local.get("channel_id"):
+                state = dict(state, message_ids=list(dict.fromkeys(
+                    state.get("message_ids", []) + local.get("message_ids", []))))
             merged[batch] = state
             restored.append(batch)
     rows = (await sheet_call({"action": "all_rows"})).json()["rows"]
@@ -1755,6 +1826,7 @@ QUICK_HELP = """**購物清單使用說明**
 `結算` 和訂單截圖一起傳出，下單人或代傳人核對後按 ✅
 公布後可按按鈕認領、改歸屬，或回覆原訊息附圖追加
 `查結算` 列出本頻道最近批次，`查結算 批次編號` 查看明細
+`補發結算 批次編號` 由下單人或代傳人重貼目前明細
 按 🏁 結束認領，剩餘商品歸下單人。"""
 
 
@@ -1799,6 +1871,28 @@ async def show_settlements(message, batch):
     await send_chunks(message, text)
 
 
+async def repost_settlement(message, batch):
+    """只補發目前的帳目，保留原批次、認領和回覆入口。"""
+    state = SETTLEMENTS.get(batch) if batch else replied_settlement(message)
+    if not state or state["channel_id"] != message.channel.id:
+        await message.reply("請回覆原結算訊息，或輸入 `補發結算 批次編號`。")
+        return
+    if not can_manage(state, message.author.id):
+        await message.reply("只有下單人或代傳人可以補發結算。")
+        return
+    async with settlement_lock(state["batch"]):
+        if state.get("commit_attempt") or state.get("append_attempt") or state["batch"] in _ledger_uncertain:
+            await message.reply("這筆結算正在核對寫入結果，請先完成原草稿。")
+            return
+        if state.get("closed"):
+            text = settle.render_closed(state, state["mentions"])
+            view = None
+        else:
+            text = settle.render(state, final=True, mentions=state["mentions"])
+            view = settlement_view(state)
+        await send_chunks(message, "【補發】" + text, register=state, view=view)
+
+
 @bot.event
 async def on_message(message: discord.Message):
     # 不處理任何 bot（包含自己），避免和其他 bot 互相觸發
@@ -1817,6 +1911,9 @@ async def on_message(message: discord.Message):
         return
     if text == "我的清單":
         await show_shopping_list(message)
+        return
+    if command and command[0] == "補發結算":
+        await repost_settlement(message, command[1] if len(command) > 1 else "")
         return
     if command and command[0] == "查結算":
         await show_settlements(message, command[1] if len(command) > 1 else "")
@@ -1891,9 +1988,8 @@ async def on_message(message: discord.Message):
 
     # ---- 刪除 ----
     if parsed["action"] == "delete":
-        # regex 優先、LLM 只當備援：LLM 抽的網址會被截斷，新增和刪除兩次抽的
-        # 結果不一定一樣，那樣就永遠對不上同一筆
-        url = extract_first_url(text) or parsed["url"]
+        # 只信任原訊息的網址，避免模型補出其他商品的連結。
+        url = extract_first_url(text) or ""
         item_name = parsed["itemName"]
 
         if not url and not item_name:
@@ -1926,8 +2022,7 @@ async def on_message(message: discord.Message):
     quantity = parsed["quantity"]
     model_spec = parsed["modelSpec"]
 
-    # regex 優先、LLM 只當備援（同上：LLM 會把長網址截斷成點不開的連結）
-    url = extract_first_url(text) or parsed["url"]
+    url = extract_first_url(text) or ""
 
     if not url:
         await safe_react(message, "⏳", remove=True)

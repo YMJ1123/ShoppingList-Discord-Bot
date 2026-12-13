@@ -130,7 +130,7 @@ check("回報做了什麼", done, ["淘寶 加上「ID」欄", "淘寶 替 3 列
 check("淘寶標題：ID 接在結算批次後面", fake.tabs["淘寶"][0][8:], ["結算批次", "ID"])
 check("京東標題：補上結算批次和 ID", fake.tabs["京東"][0][8:], ["結算批次", "ID"])
 ids = [r["id"] for r in store.rows()]
-check("每一列都有 ID，而且不重複", (all(re.fullmatch(r"[0-9a-f]{8}", i) for i in ids), len(set(ids))), (True, 4))
+check("每一列都有 ID，而且不重複", (all(re.fullmatch(r"[0-9a-f]{24}", i) for i in ids), len(set(ids))), (True, 4))
 check("ID 欄和 _bot 分頁設成隱藏", fake.hidden, ["_bot", ("淘寶", 9), ("京東", 9)])
 check("結算紀錄有標題列", fake.tabs[LEDGER][0], sheets.LEDGER_HEADER)
 check("再跑一次什麼都不用做", store.ensure_layout(), [])
@@ -162,7 +162,7 @@ print("\nadd")
 new = store.add("京東", {"name": "藍牙耳機", "spec": "灰", "url": "https://3.cn/x", "qty": 3, "buyer": "carol"})
 last = fake.tabs["京東"][-1]
 check("寫在正確的欄位，並帶著新的 ID", (last[0], last[1], last[2], last[4], last[7], last[9] == new["id"], len(new["id"])),
-      ("藍牙耳機", "灰", "https://3.cn/x", 3, "carol", True, 8))
+      ("藍牙耳機", "灰", "https://3.cn/x", 3, "carol", True, 24))
 check("新增後讀得到", [r["name"] for r in store.rows() if r["tab"] == "京東"], ["電動牙刷", "藍牙耳機"])
 
 print("\ndelete：認 ID，不認列號")
@@ -315,7 +315,7 @@ check("恢復時明確回報損壞狀態", "狀態讀不回來" in error_of(safe
 print("\nHTTP 重試不能重複新增或刪列")
 
 def retry_count(operation, statuses):
-    original_request, original_sleep = sheets.requests.request, sheets.time.sleep
+    original_sleep = sheets.time.sleep
     calls = []
     api = sheets.Sheets("fake", {})
     api._headers = lambda: {}
@@ -323,16 +323,18 @@ def retry_count(operation, statuses):
     def request(*args, **kwargs):
         status = statuses[min(len(calls), len(statuses) - 1)]
         calls.append(status)
+        if isinstance(status, Exception):
+            raise status
         return SimpleNamespace(status_code=status, ok=status < 400, text="failed", json=lambda: {})
 
-    sheets.requests.request = request
+    api.session.request = request
     sheets.time.sleep = lambda _: None
     try:
         operation(api)
     except sheets.SheetsError:
         pass
     finally:
-        sheets.requests.request, sheets.time.sleep = original_request, original_sleep
+        sheets.time.sleep = original_sleep
     return len(calls)
 
 check("append 回 500 不盲目重送", retry_count(lambda api: api.append("淘寶", ["商品"]), [500, 200]), 1)
@@ -382,5 +384,40 @@ mine2 = [dict(R("a", "小米風扇", "https://item.taobao.com/item.htm?id=111111
 check("同一個商品 ID 而且還沒結算的才算重複", [r["id"] for r in shopping.find_duplicates("https://detail.tmall.com/item.htm?id=111111111111&x=1", mine2)], ["a"])
 check("短連結也認得", [r["id"] for r in shopping.find_duplicates("https://e.tb.cn/h.x?tk=2", mine2)], ["c"])
 check("沒登記過", shopping.find_duplicates("https://item.taobao.com/item.htm?id=555555555555", mine2), [])
+
+
+check("讀取連線中斷和閘道逾時可退避重試", retry_count(lambda api: api.meta(), [sheets.requests.ConnectionError(), 504, 401, 401]), 4)
+check("繁體京東", shopping.platform("買 京東分享", "https://example.com"), "京東")
+check("不同平台的相同數字 ID 不算重複", shopping.find_duplicates("https://item.jd.com/111111111111.html", mine), [])
+fake = legacy()
+store = Store(fake)
+store.ensure_layout()
+fake.calls.clear()
+item = dict(buyer="demo", url="https://e.tb.cn/h.test", qty=1, name="新商品", spec="紅")
+added, _ = store.add_checked("淘寶", item)
+check("查重及新增共用一次讀取", fake.calls, ["get", "append"])
+check("相同網址再次登記會提示", store.add_checked("淘寶", item)[1][0]["id"], added["id"])
+for key, value in [("qty", 2), ("spec", "黑"), ("url", "https://e.tb.cn/h.other")]:
+    stale = {**added, key: value}
+    check(f"草稿的 {key} 已過時，拒絕回寫", len(store.validate_settlement("B", [stale])), 1)
+
+def lost_response(operation):
+    def run(*args):
+        operation(*args)
+        raise sheets.requests.ReadTimeout()
+    return run
+
+fake.append = lost_response(fake.append)
+fake.batch = lost_response(fake.batch)
+before = store.rows()
+check("已結算的列即使指定 ID 也不能刪除", store.delete(before[0]["id"]), None)
+added = store.add("淘寶", item)
+check("新增回應遺失只寫入一次", [r["id"] for r in store.rows() if r["id"] == added["id"]], [added["id"]])
+check("刪除回應遺失依 ID 查核", store.delete(added["id"])["id"], added["id"])
+check("相鄰商品和原本順序都保留", store.rows(), before)
+old = [["B1"], ["B2"], ["B3"]]
+check("等長更新只寫本批帳本", store._ledger_updates("B2", [["B2", "new"]], old)[0]["range"], "'結算紀錄'!A3:L3")
+check("等長更新只寫本批快照", store._state_updates("B2", {"batch": "B2"}, old)[0]["range"], "'_bot'!A3:Z3")
+
 
 print(f"\n全部 {PASSED} 項測試通過 ✓\n")

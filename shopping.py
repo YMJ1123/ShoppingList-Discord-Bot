@@ -23,7 +23,9 @@ def url_key(raw) -> str:
 
 def platform(text: str, url: str) -> str:
     """京東的連結或分享文字記到「京東」分頁，其他（含天貓）記到「淘寶」。"""
-    return "京東" if ("京东" in (text or "") or "jd.com" in (url or "") or "3.cn" in (url or "")) else "淘寶"
+    if re.match(r"https?://(?:[\w-]+\.)*(?:jd\.com|3\.cn)(?:[/:?#]|$)", url or "", re.I):
+        return "京東"
+    return "京東" if re.search("京[東东]", text or "") else "淘寶"
 
 
 def _norm(s) -> str:
@@ -42,7 +44,7 @@ def find_delete_target(url: str, name: str, rows: list[dict]) -> tuple[str, list
         return ("one" if len(hits) == 1 else "choose", hits) if hits else None
 
     key = url_key(url)
-    found = result([r for r in rows if url_key(r["url"]) == key]) if key else None
+    found = result([r for r in rows if same_product(url, r["url"])]) if key else None
     q = _norm(name)
     if not found and q:
         found = (result([r for r in rows if _norm(r["name"]) == q])
@@ -50,7 +52,11 @@ def find_delete_target(url: str, name: str, rows: list[dict]) -> tuple[str, list
     return found or ("none", [])
 
 
+def same_product(url: str, other: str) -> bool:
+    key = url_key(url)
+    return bool(key and key == url_key(other) and platform("", url) == platform("", other))
+
+
 def find_duplicates(url: str, rows: list[dict]) -> list[dict]:
     """這個人還沒結算的列裡，和這個網址是同一件商品的（給「你已經登記過了」的提醒用）。"""
-    key = url_key(url)
-    return [r for r in rows if key and not r.get("batch") and url_key(r["url"]) == key]
+    return [r for r in rows if not r.get("batch") and same_product(url, r["url"])]

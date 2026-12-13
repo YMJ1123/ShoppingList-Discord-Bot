@@ -374,7 +374,7 @@ pencil_rows = [{"tab": "淘寶", "row": 90, "name": "适用applepencil笔尖", "
 pencil_payload = settle.match_payload(delta, pencil_rows)
 pencil_writes, _ = settle.assign(delta, pencil_rows, pencil_payload, [{"no": 15, "rows": ["淘寶90"], "confidence": "high"}])
 check("配對 delta 同步更新完整結算的新商品", appended["units"][-1]["items"][0]["shares"], [{"owner": "carol", "cny": 9.8}])
-check("只產生新配對列的表格寫入", pencil_writes, [{"id": "", "tab": "淘寶", "row": 90, "name": "适用applepencil笔尖", "buyer": "carol", "price": 9.8}])
+check("只產生新配對列的表格寫入", pencil_writes, [{"id": "", "tab": "淘寶", "row": 90, "name": "适用applepencil笔尖", "buyer": "carol", "spec": "白色【2 枚装】", "qty": 1, "price": 9.8}])
 
 same_base, _, _, _ = build([shot([("原登記商品", "白色", 1, 10), ("已認領商品", "", 1, 10)], 150, "5127481190470000001")], [], [])
 settle.claim(same_base, 1, "bob")
@@ -451,5 +451,13 @@ for no, owner in zip((3, 4, 5), ("c", "d", "e")):
     settle.claim(round_after, no, owner)
 check("獨立新付款的尾數分配也會改到原成員", (settle.totals(round_before)["twd"], settle.totals(round_after)["twd"]), ({"a": 1, "b": 0}, {"a": 1, "b": 1, "c": 0, "d": 0, "e": 0}))
 check("通知比較完整結算的整數台幣，新增但仍為零的人略過", settle.changed_owners(round_before, round_after), {"b"})
+
+
+invalid = [{"name": "牙刷", "paid_price": v} for v in ("-2", "− 3", float("inf"), float("nan"), 0.001, True)]
+invalid.append({"name": "牙刷", "qty": 1.5, "paid_price": 2})
+shot = settle.clean_shot({"items": invalid + [{"name": "筆尖", "paid_price": "¥9.80"}]})
+check("無效金額及非整數件數保留漏讀警告", shot["dropped"], len(invalid))
+check("缺少數量預設為一件", [(it["qty"], it["price"]) for it in shot["items"]], [(1, 9.8)])
+
 
 print(f"\n全部 {PASSED} 項測試通過 ✓\n")

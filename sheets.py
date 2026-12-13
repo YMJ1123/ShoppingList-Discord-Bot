@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 
 import requests
+import shopping
 
 TABS = ("淘寶", "京東")
 BASE_HEADER = ["預購買商品", "商品型號規格", "商品網址", "商品價格", "商品數量", "預估價格", "實際價格", "購買人"]
@@ -38,13 +39,14 @@ class Sheets:
 
     def __init__(self, spreadsheet_id: str, credentials: dict):
         self.id, self.cred = spreadsheet_id, credentials
+        self.session = requests.Session()
         self.token, self.token_until = "", 0.0
         self.base = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
 
     def _headers(self) -> dict:
         if time.time() > self.token_until - 60:
-            r = requests.post("https://oauth2.googleapis.com/token", timeout=20,
-                              data={**self.cred, "grant_type": "refresh_token"})
+            r = self.session.post("https://oauth2.googleapis.com/token", timeout=20,
+                                  data={**self.cred, "grant_type": "refresh_token"})
             if not r.ok:
                 raise SheetsError(f"Google 授權失敗（{r.status_code}）：{r.text[:200]}")
             body = r.json()
@@ -54,12 +56,18 @@ class Sheets:
     def _call(self, method: str, path: str, retry: bool = True, **kw):
         refreshed = False
         for wait in (2, 5, 12, None):  # 每分鐘讀寫次數有上限，撞到就等一下再試
-            r = requests.request(method, self.base + path, headers=self._headers(), timeout=30, **kw)
+            try:
+                r = self.session.request(method, self.base + path, headers=self._headers(), timeout=30, **kw)
+            except (requests.ConnectionError, requests.Timeout):
+                if method != "GET" or wait is None:
+                    raise
+                time.sleep(wait)
+                continue
             if r.status_code == 401 and not refreshed:
                 self.token_until = 0
                 refreshed = True
-                r = requests.request(method, self.base + path, headers=self._headers(), timeout=30, **kw)
-            can_retry = r.status_code == 429 or (retry and r.status_code in (500, 502, 503))
+                r = self.session.request(method, self.base + path, headers=self._headers(), timeout=30, **kw)
+            can_retry = r.status_code == 429 or (retry and r.status_code in (500, 502, 503, 504))
             if not can_retry or wait is None:
                 break
             time.sleep(wait)
@@ -188,7 +196,7 @@ class Store:
                 has_name = 0 <= col["name"] < len(r) and self._text(r[col["name"]])
                 has_id = 0 <= col["id"] < len(r) and self._text(r[col["id"]])
                 if has_name and not has_id:
-                    updates.append({"range": f"'{tab}'!{col_letter(col['id'])}{i}", "values": [[secrets.token_hex(4)]]})
+                    updates.append({"range": f"'{tab}'!{col_letter(col['id'])}{i}", "values": [[secrets.token_hex(12)]]})
                     missing += 1
             if missing:
                 done.append(f"{tab} 替 {missing} 列補上 ID")
@@ -214,23 +222,37 @@ class Store:
         return done
 
     # ------------------------------------------------------------ 新增／刪除
-    def add(self, tab: str, item: dict) -> dict:
-        t = self._read()[tab]
+    def add_checked(self, tab: str, item: dict, force: bool = False):
+        """重複檢查與組合新增列共用一次讀取。"""
+        data = self._read()
+        mine = [r for r in self._rows(data) if r["buyer"] == item["buyer"]]
+        duplicates = shopping.find_duplicates(item["url"], mine)
+        if duplicates and not force:
+            return None, duplicates
+        return self.add(tab, item, data=data), []
+
+    def add(self, tab: str, item: dict, *, data=None) -> dict:
+        t = (data or self._read())[tab]
         col = t["col"]
         if col["id"] < 0 or col["batch"] < 0:
             raise SheetsError(f"分頁「{tab}」還沒有 ID 欄，請先執行 ensure_layout")
         row = [""] * max(len(t["header"]), col["id"] + 1)
-        row_id = secrets.token_hex(4)
+        row_id = secrets.token_hex(12)
         for key, value in (("name", item["name"]), ("spec", item.get("spec", "")), ("url", item.get("url", "")),
                            ("qty", item.get("qty", 1)), ("buyer", item["buyer"]), ("id", row_id)):
             row[col[key]] = value
-        self.sheets.append(tab, row)
+        try:
+            self.sheets.append(tab, row)
+        except (requests.Timeout, requests.ConnectionError, SheetsError):
+            # 重送 append 會重複登記，改以本次產生的唯一 ID 核對。
+            if not any(r["id"] == row_id for r in self.rows()):
+                raise
         return {"tab": tab, "id": row_id, **item}
 
     def delete(self, row_id: str, expected_buyer: str | None = None, expected: dict | None = None) -> dict | None:
         """重新定位 ID 目前所在列，核對所有人與選擇時的商品快照後刪除。"""
         target = next((r for r in self.rows() if r["id"] and r["id"] == row_id), None)
-        if target is None:
+        if target is None or target["batch"]:
             return None
         if expected_buyer is not None and target["buyer"] != expected_buyer:
             return None
@@ -238,9 +260,14 @@ class Store:
             return None
         if self._gids is None:
             self._gids = self.sheets.meta()
-        self.sheets.batch([{"deleteDimension": {"range": {
+        request = {"deleteDimension": {"range": {
             "sheetId": self._gids[target["tab"]], "dimension": "ROWS",
-            "startIndex": target["row"] - 1, "endIndex": target["row"]}}}])
+            "startIndex": target["row"] - 1, "endIndex": target["row"]}}}
+        try:
+            self.sheets.batch([request])
+        except (requests.Timeout, requests.ConnectionError, SheetsError):
+            if any(r["id"] == row_id for r in self.rows()):
+                raise
         return target
 
     # ------------------------------------------------------------ 結算
@@ -257,7 +284,7 @@ class Store:
                 reason = "這一列已經不存在（可能被刪掉了）"
             elif cur["id"] in seen:
                 reason = "同一列重複出現"
-            elif any(cur[key] != w[key] for key in ("name", "buyer", "spec", "qty") if key in w):
+            elif any(cur[key] != w[key] for key in ("tab", "name", "buyer", "spec", "qty", "url") if key in w):
                 reason = "這一列的商品或購買人已經變了，請重新確認結算草稿"
             elif cur["batch"] and cur["batch"] != batch:
                 reason = f"已經在批次 {cur['batch']} 結算過"
@@ -314,17 +341,27 @@ class Store:
         return updates
 
     # ------------------------------------------------------------ 結算紀錄
+    @staticmethod
+    def _replace_batch(tab, width, old, batch, block):
+        """只回寫有變動的範圍。批次縮短時，同一請求清除尾端殘留的列。"""
+        indices = [i for i, row in enumerate(old) if row and str(row[0]) == batch]
+        start = indices[0] if indices else len(old)
+        end = indices[-1] + 1 if indices else start
+        values = list(block)
+        if len(indices) != end - start:
+            values.extend(row for row in old[start:end] if not row or str(row[0]) != batch)
+        if len(values) != end - start:
+            values.extend(old[end:])
+            values.extend([[]] * (len(old) - start - len(values)))
+        if not values:
+            return []
+        padded = [list(row[:width]) + [""] * max(0, width - len(row)) for row in values]
+        return [{"range": f"'{tab}'!A{start+2}:{col_letter(width-1)}{start+1+len(values)}", "values": padded}]
+
     def _ledger_updates(self, batch: str, block: list[list], old=None) -> list[dict]:
         if old is None:
             old = self.sheets.get([f"'{LEDGER}'!A2:L"])[0]
-        first = next((i for i, r in enumerate(old) if r and str(r[0]) == batch), None)
-        rest = [r for r in old if r and str(r[0]) != batch]
-        at = len(rest) if first is None else len([r for r in old[:first] if r and str(r[0]) != batch])
-        new = rest[:at] + block + rest[at:]
-        width = len(LEDGER_HEADER)
-        new += [[] for _ in range(max(0, len(old) - len(new)))]
-        values = [list(r[:width]) + [""] * max(0, width - len(r)) for r in new]
-        return [{"range": f"'{LEDGER}'!A2:L{len(values) + 1}", "values": values}] if values else []
+        return self._replace_batch(LEDGER, len(LEDGER_HEADER), old, batch, block)
 
     def write_ledger(self, batch: str, block: list[list]):
         """替換這個批次的紀錄，尾端清空和新內容在同一次寫入完成。"""
@@ -339,13 +376,7 @@ class Store:
         block = [[batch, stamp] + chunks[i:i + 24] for i in range(0, len(chunks), 24)]
         if old is None:
             old = self.sheets.get([f"'{STATE}'!A2:Z"])[0]
-        first = next((i for i, r in enumerate(old) if r and str(r[0]) == batch), None)
-        rest = [r for r in old if r and str(r[0]) != batch]
-        at = len(rest) if first is None else len([r for r in old[:first] if r and str(r[0]) != batch])
-        new = rest[:at] + block + rest[at:]
-        new += [[] for _ in range(max(0, len(old) - len(new)))]
-        values = [list(r) + [""] * (26 - len(r)) for r in new]
-        return [{"range": f"'{STATE}'!A2:Z{len(values) + 1}", "values": values}]
+        return self._replace_batch(STATE, 26, old, batch, block)
 
     def write_state(self, batch: str, state: dict):
         """把 bot 的完整結算狀態存在隱藏分頁，主機壞了可以從這裡還原。"""

@@ -36,7 +36,7 @@ def find_delete_target(url: str, name: str, rows: list[dict]) -> tuple[str, list
     "one"    → 唯一一筆，可以直接刪
     "choose" → 同一層對到好幾筆，要讓他選，不能默默拿第一筆
     "none"   → 找不到
-    比對順序：商品 ID → 名稱完全相同 → 名稱互相包含。
+    比對順序：商品 ID → 名稱完全相同 → 名稱互相包含 → 規格包含（使用者自己打的品項記在規格欄）。
     """
     def result(hits):
         return ("one" if len(hits) == 1 else "choose", hits) if hits else None
@@ -46,7 +46,8 @@ def find_delete_target(url: str, name: str, rows: list[dict]) -> tuple[str, list
     q = _norm(name)
     if not found and q:
         found = (result([r for r in rows if _norm(r["name"]) == q])
-                 or result([r for r in rows if _norm(r["name"]) and (q in _norm(r["name"]) or _norm(r["name"]) in q)]))
+                 or result([r for r in rows if _norm(r["name"]) and (q in _norm(r["name"]) or _norm(r["name"]) in q)])
+                 or result([r for r in rows if q in _norm(r.get("spec"))]))
     return found or ("none", [])
 
 

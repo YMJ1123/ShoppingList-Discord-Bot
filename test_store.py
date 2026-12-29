@@ -355,6 +355,9 @@ check("兩個完全同名 → 要選", ids_of(shopping.find_delete_target("", "�
 check("模糊對到三筆 → 要選", ids_of(shopping.find_delete_target("", "風扇", mine)), ("choose", ["a", "b", "c"]))
 check("網址沒對到 → 再用名稱找", ids_of(shopping.find_delete_target("https://item.taobao.com/item.htm?id=999999999999", "電動牙刷", mine)), ("one", ["d"]))
 check("都沒有", ids_of(shopping.find_delete_target("", "不存在", mine)), ("none", []))
+typed = [dict(R("x", "美国ZAGG自格钢化膜"), spec="iphone 8 透明"), dict(R("y", "iphone 8 手机壳"), spec="黑色")]
+check("名稱沒有、規格有（使用者自己打的品項）→ 找得到", ids_of(shopping.find_delete_target("", "iPhone 8 透明", typed)), ("one", ["x"]))
+check("名稱對得到就不看規格", ids_of(shopping.find_delete_target("", "iphone 8", typed)), ("one", ["y"]))
 check("沒有網址也沒有名稱", ids_of(shopping.find_delete_target("", "", mine)), ("none", []))
 check("繁體指令能找到簡體商品", ids_of(shopping.find_delete_target("", "電動牙刷", [R("a", "电动牙刷")])), ("one", ["a"]))
 check("簡體指令能找到繁體商品", ids_of(shopping.find_delete_target("", "小米风扇", [R("a", "小米風扇")])), ("one", ["a"]))

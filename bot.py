@@ -77,6 +77,49 @@ def extract_first_url(text: str) -> str | None:
     return match.group(0).split("](")[0].rstrip(URL_TRAILING_PUNCT)
 
 
+# 淘寶／京東「分享」複製出來的固定格式：
+#   【淘宝】假一赔四 https://e.tb.cn/h.xxx?tk=yyy MF278 「商品標題」点击链接直接打开 或者 淘宝搜索直接打开
+# 除了標題以外都不是使用者打的字：平台標籤後面是商家標語，網址後面的 MF278 是口令碼。
+SHARE_TAG_RE = re.compile(r"【(?:淘宝|淘寶|天猫|天貓|京东|京東|闲鱼)】.*$", re.S)
+SHARE_CODE_RE = re.compile(r"^\s*[A-Z]{2}\d{3,4}(?=\s|「|$)")
+SHARE_TAIL_RE = re.compile(r"点击链接直接打开(?:\s*或者\s*\S{0,4}搜索直接打开)?")
+SHARE_TITLE_RE = re.compile(r"「([^「」]+)」")
+
+
+def split_share_text(text: str) -> tuple[str, str] | None:
+    """把「買」的訊息拆成 (使用者自己打的字, 分享文裡的商品標題)。網址後面沒有「標題」就回 None。
+
+    標題一定在網址後面，所以使用者自己在前面打的「AR膜」不會被當成標題。
+    """
+    first = URL_REGEX.search(text)
+    if not first:
+        return None
+    md = MD_LINK_RE.search(text)  # [顯示文字](真實網址)：整段都算網址
+    before, after = text[:first.start()], text[(md or first).end():]
+    title = SHARE_TITLE_RE.search(after)
+    if not title or not title.group(1).strip():
+        return None
+    if md:
+        before = before.removesuffix("[")
+    before = SHARE_TAG_RE.sub("", before.strip().removeprefix("買"))
+    between = SHARE_CODE_RE.sub("", after[:title.start()])
+    rest = SHARE_TAIL_RE.sub("", after[title.end():])
+    typed = " ".join(" ".join((before, between, rest)).split())
+    return typed, title.group(1).strip()
+
+
+# 開頭的「兩個」「3 片」是數量；「3片裝」「四包200張」是規格的一部分，不能剪掉
+LEADING_QTY_RE = re.compile(
+    r"^(?:\d+|[一二兩两三四五六七八九十]+)\s*"
+    r"(?:[個个台片組组件份雙双條条盒包隻只支張张套瓶本袋對对](?![裝装入\d])|$)\s*的?\s*"
+)
+
+
+def typed_spec(typed: str) -> str:
+    """不靠 LLM，從使用者打的字裡去掉開頭的數量。LLM 漏填規格時用，寧可多寫也不要默默丟掉。"""
+    return LEADING_QTY_RE.sub("", typed).removesuffix("的").strip()
+
+
 def safe_quantity(value) -> int:
     """把 LLM 回傳的數量安全轉成正整數，失敗一律回 1。"""
     try:
@@ -241,14 +284,33 @@ SYSTEM_PROMPT = (
     "- 只輸出 JSON，不要有其他解釋文字。"
 )
 
+# 貼了分享文的「買」：商品標題已經由 split_share_text 切出來，LLM 只看使用者自己打的字
+TYPED_PROMPT = (
+    "使用者要代購一件商品，商品標題已經知道了。下面是使用者另外打的字，說明要買幾件、要哪個品項"
+    "（款式、型號、顏色、尺寸、包裝等選項）。\n"
+    "請嚴格回傳以下 JSON 格式：\n"
+    '{"quantity": 1, "modelSpec": "品項"}\n\n'
+    "規則：\n"
+    "- quantity：要買幾件，必須是整數，中文數字轉成阿拉伯數字，沒寫就是 1。"
+    "「兩片裝」「3入」「四包200張」這種是包裝規格，不是購買數量。\n"
+    "- modelSpec：除了購買數量以外的內容，照原文保留，不要翻譯、改寫或省略。"
+    "就算看起來像商品名稱（例如 AR鋼化膜）也是使用者選的品項，要放進來。只寫了數量就留空字串。\n"
+    "- 只輸出 JSON，不要有其他解釋文字。\n\n"
+    "例子：\n"
+    '兩個 iphone 17pro AR鋼化膜 → {"quantity": 2, "modelSpec": "iphone 17pro AR鋼化膜"}\n'
+    '1個型號:深空灰 的 → {"quantity": 1, "modelSpec": "深空灰"}\n'
+    'A32 5G/超清款 3片裝 → {"quantity": 1, "modelSpec": "A32 5G/超清款 3片裝"}\n'
+    '三個 → {"quantity": 3, "modelSpec": ""}'
+)
+
 VALID_ACTIONS = {"add", "delete", "other"}
 
 # 帶有「刪除意圖」的關鍵字：訊息不是「買」開頭時，符合這個才會送 LLM 判斷
 DELETE_INTENT_RE = re.compile(r"刪除|刪掉|移除|取消|不用買|不想買|不買了|別買|退掉")
 
 
-async def parse_with_llm(message_content: str) -> dict | None:
-    """呼叫 Groq API 解析購物訊息，含 429 自動重試，回傳 dict 或 None。"""
+async def ask_groq(system_prompt: str, content: str) -> dict | None:
+    """呼叫 Groq API 解析訊息，含 429 自動重試，回傳 JSON 物件或 None。"""
     raw_text = ""
 
     for attempt in range(1, GROQ_MAX_RETRIES + 1):
@@ -256,8 +318,8 @@ async def parse_with_llm(message_content: str) -> dict | None:
             response = await groq_client.chat.completions.create(
                 model=GROQ_MODEL,
                 messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": message_content},
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": content},
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.1,
@@ -272,18 +334,10 @@ async def parse_with_llm(message_content: str) -> dict | None:
             )
             raw_text = response.choices[0].message.content.strip()
             parsed = json.loads(raw_text)
-
-            action = str(parsed.get("action", "")).lower()
-            if action not in VALID_ACTIONS:
-                action = "other"
-
-            return {
-                "action": action,
-                "itemName": str(parsed.get("itemName", "")),
-                "quantity": safe_quantity(parsed.get("quantity")),
-                "modelSpec": str(parsed.get("modelSpec", "")),
-                "url": str(parsed.get("url", "")),
-            }
+            if not isinstance(parsed, dict):
+                print(f"[ERROR] LLM 回傳的不是 JSON 物件: {raw_text!r}")
+                return None
+            return parsed
 
         except json.JSONDecodeError as e:
             print(f"[ERROR] LLM 回傳的不是有效 JSON: {e}")
@@ -304,6 +358,36 @@ async def parse_with_llm(message_content: str) -> dict | None:
             return None
 
     return None
+
+
+async def parse_with_llm(message_content: str) -> dict | None:
+    """解析購物訊息，回傳 action / itemName / quantity / modelSpec / url，失敗回 None。"""
+    share = split_share_text(message_content) if message_content.startswith("買") else None
+    if share and not DELETE_INTENT_RE.search(share[0]):
+        # 標題和使用者打的字都像商品名稱，整段丟給 LLM 會把兩欄填反，所以標題不讓它決定
+        typed, title = share
+        parsed = await ask_groq(TYPED_PROMPT, typed) if typed else {}
+        if parsed is None:
+            return None
+        return {
+            "action": "add",
+            "itemName": title,
+            "quantity": safe_quantity(parsed.get("quantity")),
+            "modelSpec": str(parsed.get("modelSpec") or "").strip() or typed_spec(typed),
+            "url": "",  # 呼叫端用 extract_first_url 從原文抓
+        }
+
+    parsed = await ask_groq(SYSTEM_PROMPT, message_content)
+    if parsed is None:
+        return None
+    action = str(parsed.get("action", "")).lower()
+    return {
+        "action": action if action in VALID_ACTIONS else "other",
+        "itemName": str(parsed.get("itemName") or ""),
+        "quantity": safe_quantity(parsed.get("quantity")),
+        "modelSpec": str(parsed.get("modelSpec") or ""),
+        "url": str(parsed.get("url") or ""),
+    }
 
 
 # -------------------------------------------------

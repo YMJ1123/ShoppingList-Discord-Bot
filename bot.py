@@ -120,6 +120,85 @@ def typed_spec(typed: str) -> str:
     return LEADING_QTY_RE.sub("", typed).removesuffix("的").strip()
 
 
+# 不靠 LLM 拆數量。只處理看得準的寫法，其他一律回 None 交給 LLM。
+CN_DIGITS = {c: n for n, cs in enumerate(("", "一", "二兩两", "三", "四", "五", "六", "七", "八", "九")) for c in cs}
+CN_NUM = "一二兩两三四五六七八九十"
+UNITS = "個个件台雙双對对組组份套條条盒包隻只支張张片瓶本袋頂顶罐箱串把塊块顆颗卷捲副"
+PACK_TAIL = r"(?:[裝装](?![飾饰備备])|入)"  # 「3片裝」「2入」是包裝規格
+QTY_RE = re.compile(rf"(\d+|[{CN_NUM}]+)\s*([{UNITS}])(?!{PACK_TAIL})")
+# 規格裡的數量：「3片裝」「三件套」「兩件式」「四包200張」
+PACK_RE = re.compile(
+    rf"(?:\d+|[{CN_NUM}]+)\s*(?:[{UNITS}]?{PACK_TAIL}|件[套組组式]|[{UNITS}]\d+\s*[張张片抽入])")
+# 「兩個人用」「三個月份」：量詞後面還有字，不一定是購買數量
+QTY_UNCLEAR_TAIL_RE = re.compile(r"[套組组式月人\d]")
+# 不是「數字＋量詞」但也在講數量，或是夾了客套話：黑色 x2、數量:2、各2、兩個黑色謝謝
+OTHER_QTY_RE = re.compile(r"[xX×*＊+＋]\s*\d+\s*$|[數数]量|[各每共]\s*\d|[謝谢]|麻[煩烦]|[幫帮]|[想需]?要|[請请]")
+# 「黑色 x2」「黑色*2」。前面是英數字（vivo x9）或大寫 X 可能是型號，不算
+TIMES_RE = re.compile(r"(?<=[一-鿿])\s*[x×*＊]\s*([1-9])$")
+SPEC_LABEL_RE = re.compile(r"(?:型[號号]|[顏颜]色|[規规]格|尺寸|尺[碼码]|款式)\s*[:：]\s*")
+
+
+def number_of(text: str) -> int | None:
+    """「3」「兩」「十二」「二十五」轉成整數，看不懂回 None。"""
+    if text.isdecimal():
+        return int(text)
+    tens, ten, ones = text.rpartition("十")
+    if (tens and tens not in CN_DIGITS) or (ones and ones not in CN_DIGITS) or not (ten or ones):
+        return None
+    return (CN_DIGITS.get(tens, 1) * 10 if ten else 0) + CN_DIGITS.get(ones, 0)
+
+
+def clean_spec(spec: str) -> str:
+    """去掉「型號:」這種欄位名稱和結尾的「的」。有兩個以上的欄位名稱時留著，不然分不出誰是誰。"""
+    spec = spec.strip(" ,，、")
+    label = SPEC_LABEL_RE.match(spec)
+    if label and len(SPEC_LABEL_RE.findall(spec)) == 1:
+        spec = spec[label.end():]
+    return spec.removesuffix("的").strip()
+
+
+def split_typed(typed: str) -> tuple[int, str] | None:
+    """用規則把使用者打的字拆成 (數量, 規格)。寫法不夠明確就回 None，讓 LLM 判斷。"""
+    if re.fullmatch(rf"\d+|[{CN_NUM}]+", typed):  # 整段只有一個數字
+        qty = number_of(typed)
+        return (qty, "") if qty else None
+    times = TIMES_RE.search(typed)
+    if times:
+        rest = split_typed(typed[:times.start()])  # 前面還有別的數量（兩個 黑色 x2）就不確定
+        return (int(times[1]), rest[1]) if rest and rest[0] == 1 and rest[1] else None
+    if OTHER_QTY_RE.search(typed):
+        return None
+    # 規格裡的數量先遮掉（長度不變），剩下的才是購買數量
+    bare = PACK_RE.sub(lambda m: "\0" * len(m[0]), typed)
+    found = list(QTY_RE.finditer(bare))
+    if not found:
+        # 沒有量詞的阿拉伯數字是尺碼或型號（43 穹灰、256G）；中文數字可能是沒列到的量詞，不猜
+        if re.search(rf"[{CN_NUM}]", bare):
+            return None
+        return 1, clean_spec(typed)
+    if len(found) > 1:
+        return None
+    hit = found[0]
+    qty, before, after = number_of(hit[1]), typed[:hit.start()], typed[hit.end():]
+    if not qty or QTY_UNCLEAR_TAIL_RE.match(after):
+        return None
+    if not before:
+        return qty, clean_spec(after.strip().removeprefix("的"))
+    # 放在最後面的「三個」。前面緊接英數字（17pro3個）或「各、每、共、第」就不確定；「200張」多半是包裝
+    if not after and hit[2] in "個个件台雙双份" and not re.search(r"[各每共第]$|[A-Za-z0-9.]$", before):
+        return qty, clean_spec(before)
+    return None
+
+
+def copied_bare_number(qty: int, typed: str) -> bool:
+    """LLM 的數量是不是把尺碼或型號抄過來的：數字有出現在原文，但每一處都不像在講數量。"""
+    hits = [m for m in re.finditer(r"\d+", typed) if int(m[0]) == qty]
+    return qty > 1 and bool(hits) and typed != hits[0][0] and not any(
+        re.match(rf"\s*[{UNITS}](?!{PACK_TAIL})", typed[m.end():])
+        or re.search(r"(?:[xX×*＊+＋各每共]|[數数]量\s*[:：]?)\s*$", typed[:m.start()])
+        for m in hits)
+
+
 def safe_quantity(value) -> int:
     """把 LLM 回傳的數量安全轉成正整數，失敗一律回 1。"""
     try:
@@ -307,14 +386,18 @@ TYPED_PROMPT = (
     '{"quantity": 1, "modelSpec": "品項"}\n\n'
     "規則：\n"
     "- quantity：要買幾件，必須是整數，中文數字轉成阿拉伯數字，沒寫就是 1。"
+    "數字後面要有量詞（個、件、片、台、雙…），或整段只有一個數字，才是購買數量，「x2」「*2」也是；"
+    "後面沒有量詞的數字是尺碼或型號，屬於 modelSpec，quantity 填 1。"
     "「兩片裝」「3入」「四包200張」這種是包裝規格，不是購買數量。\n"
-    "- modelSpec：除了購買數量以外的內容，照原文保留，不要翻譯、改寫或省略。"
+    "- modelSpec：除了購買數量以外的內容，照原文保留，不要翻譯、改寫或省略；"
+    "只有開頭的「型號:」「顏色:」「規格:」這類欄位名稱和結尾的「的」要去掉。"
     "就算看起來像商品名稱（例如 AR鋼化膜）也是使用者選的品項，要放進來。只寫了數量就留空字串。\n"
     "- 只輸出 JSON，不要有其他解釋文字。\n\n"
     "例子：\n"
     '兩個 iphone 17pro AR鋼化膜 → {"quantity": 2, "modelSpec": "iphone 17pro AR鋼化膜"}\n'
     '1個型號:深空灰 的 → {"quantity": 1, "modelSpec": "深空灰"}\n'
     'A32 5G/超清款 3片裝 → {"quantity": 1, "modelSpec": "A32 5G/超清款 3片裝"}\n'
+    '38 米白 → {"quantity": 1, "modelSpec": "38 米白"}\n'
     '三個 → {"quantity": 3, "modelSpec": ""}'
 )
 
@@ -380,14 +463,22 @@ async def parse_with_llm(message_content: str) -> dict | None:
     if share and not DELETE_INTENT_RE.search(share[0]):
         # 標題和使用者打的字都像商品名稱，整段丟給 LLM 會把兩欄填反，所以標題不讓它決定
         typed, title = share
-        parsed = await ask_groq(TYPED_PROMPT, typed) if typed else {}
-        if parsed is None:
-            return None
+        split = split_typed(typed) if typed else (1, "")
+        if split is None:
+            parsed = await ask_groq(TYPED_PROMPT, typed)
+            if parsed is None:
+                return None
+            quantity = safe_quantity(parsed.get("quantity"))
+            spec = str(parsed.get("modelSpec") or "").strip() or typed_spec(typed)
+            if copied_bare_number(quantity, typed):
+                print(f"[WARN] LLM 把 {quantity} 當成數量，原文沒有這樣寫，改成 1 件")
+                quantity, spec = 1, typed_spec(typed)
+            split = quantity, clean_spec(spec)
         return {
             "action": "add",
             "itemName": title,
-            "quantity": safe_quantity(parsed.get("quantity")),
-            "modelSpec": str(parsed.get("modelSpec") or "").strip() or typed_spec(typed),
+            "quantity": split[0],
+            "modelSpec": split[1],
             "url": "",  # 呼叫端用 extract_first_url 從原文抓
         }
 
@@ -621,8 +712,9 @@ async def send_delete(message, url: str, item_name: str, full_text: str, choice:
 # -------------------------------------------------
 #  新增：同一件商品已經登記過的話先問一下
 # -------------------------------------------------
-ADD_PENDING: dict[str, dict] = {}  # 序號 → 等使用者決定要不要重複登記的新增
+ADD_PENDING: dict[str, dict] = {}  # 序號 → 等使用者決定要不要寫進表格的新增（重複登記、數量很大）
 ADD_PENDING_SECONDS = 600
+CONFIRM_QUANTITY = 10  # 超過這個數量先問再寫，免得把尺碼當成件數
 
 
 def added_text(payload: dict) -> str:
@@ -630,24 +722,37 @@ def added_text(payload: dict) -> str:
     return f"已把 {' '.join(parts)} 加入購物清單 🧾"
 
 
+async def ask_before_add(message, payload: dict, kind: str, text: str, yes: str, no: str, agreed: dict, declined: str):
+    """先不寫表格，用按鈕問登記的人。按同意就把 agreed 併進 payload 再送一次。"""
+    for old_token, pending in list(ADD_PENDING.items()):
+        if pending["expires"] <= time.monotonic():
+            ADD_PENDING.pop(old_token)
+    token = secrets.token_hex(8)
+    prompt = (await send_chunks(message, text, view=view_of(
+        SLButton(yes, f"sl:{kind}:{token}:y", BLUE), SLButton(no, f"sl:{kind}:{token}:n", GREY))))[-1]
+    ADD_PENDING[token] = {"payload": payload, "agreed": agreed, "declined": declined,
+                          "user_id": message.author.id, "channel_id": message.channel.id,
+                          "prompt_id": prompt.id, "expires": time.monotonic() + ADD_PENDING_SECONDS}
+
+
 async def send_add(message, payload: dict):
-    """寫進清單並回覆。同一個人已經登記過同一件商品（還沒結算）時先問要不要再加一筆。"""
+    """寫進清單並回覆。數量很大，或同一個人已經登記過同一件商品（還沒結算）時，先問再寫。"""
     try:
+        if payload["quantity"] > CONFIRM_QUANTITY and not payload.get("quantityConfirmed"):
+            spec = payload["modelSpec"] or "（沒寫）"
+            await ask_before_add(message, payload, "qty",
+                f"真的要買 **{payload['quantity']} 件**嗎？還沒有寫進清單。\n"
+                f"・商品：「{payload['itemName']}」\n・規格：{spec}",
+                f"對，{payload['quantity']} 件", "不對，取消", {"quantityConfirmed": True},
+                "好，沒有登記。請重新打一次，數量後面加上「個」或「件」會比較準，例如：`買 兩個 43 白色 …`")
+            return
         resp = await sheet_call(payload)
         print("ADD:", resp.status_code, resp.json().get("status"))
         if resp.status_code == 409 and resp.json().get("status") == "duplicate":
-            for old_token, pending in list(ADD_PENDING.items()):
-                if pending["expires"] <= time.monotonic():
-                    ADD_PENDING.pop(old_token)
-            token = secrets.token_hex(8)
             had = "\n".join(f"・「{r['itemName']}」{'（' + r['spec'] + '）' if r['spec'] else ''} ×{r['qty']}" for r in resp.json()["rows"])
-            prompt = (await send_chunks(message,
+            await ask_before_add(message, payload, "dup",
                 f"這件商品你已經登記過了：\n{had}\n還要再加一筆嗎？（想改數量的話，請先刪掉舊的再重新登記）",
-                view=view_of(SLButton("再加一筆", f"sl:dup:{token}:y", BLUE), SLButton("不用了", f"sl:dup:{token}:n", GREY)),
-            ))[-1]
-            ADD_PENDING[token] = {"payload": payload, "user_id": message.author.id,
-                                  "channel_id": message.channel.id, "prompt_id": prompt.id,
-                                  "expires": time.monotonic() + ADD_PENDING_SECONDS}
+                "再加一筆", "不用了", {"force": True}, "好，沒有重複登記。")
         elif resp.ok:
             await send_chunks(message, added_text(payload))
         else:
@@ -1640,7 +1745,7 @@ async def on_component(interaction, custom_id: str, values: list):
         await confirm_delete_choice(asker, int(args[1]), expected_choice_id=args[0])
         return
 
-    if kind == "dup":
+    if kind in ("dup", "qty"):
         pending = ADD_PENDING.get(args[0])
         if not pending or pending["expires"] <= time.monotonic():
             ADD_PENDING.pop(args[0], None)
@@ -1653,9 +1758,9 @@ async def on_component(interaction, custom_id: str, values: list):
             ADD_PENDING.pop(args[0])
             await interaction.response.defer()
             if args[1] == "y":
-                await send_add(SimpleNamespace(author=user, channel=interaction.channel, reply=msg.reply), {**pending["payload"], "force": True})
+                await send_add(SimpleNamespace(author=user, channel=interaction.channel, reply=msg.reply), {**pending["payload"], **pending["agreed"]})
             else:
-                await msg.reply("好，沒有重複登記。")
+                await msg.reply(pending["declined"])
         return
 
     # 以下都是某一筆已公布的結算上的操作

@@ -138,11 +138,17 @@ def fields(parsed):
     return parsed["action"], parsed["itemName"], parsed["quantity"], parsed["modelSpec"]
 
 
-parsed, asked = parse_using({"quantity": 2, "modelSpec": AR}, f"買 兩個 {AR} {ZAGG_SHARE}")
-check("打的字進規格、標題進商品名稱", fields(parsed), ("add", ZAGG, 2, AR))
-check("LLM 看不到標題、口令碼和標語", asked, [(bot.TYPED_PROMPT, f"兩個 {AR}")])
-parsed, _ = parse_using({"quantity": 2, "modelSpec": "", "itemName": AR}, f"買 兩個 {AR} {ZAGG_SHARE}")
-check("LLM 沒把打的字當成品項 → 不會不見", fields(parsed), ("add", ZAGG, 2, AR))
+parsed, asked = parse_using({"quantity": 9, "modelSpec": "不該用到"}, f"買 兩個 {AR} {ZAGG_SHARE}")
+check("打的字進規格、標題進商品名稱，寫法明確時不用問 LLM", (fields(parsed), asked), (("add", ZAGG, 2, AR), []))
+parsed, asked = parse_using({"quantity": 2, "modelSpec": "黑色"}, f"買 我要兩個黑色的 {ZAGG_SHARE}")
+check("規則看不準才問 LLM，而且 LLM 看不到標題、口令碼和標語",
+      (fields(parsed), asked), (("add", ZAGG, 2, "黑色"), [(bot.TYPED_PROMPT, "我要兩個黑色的")]))
+parsed, _ = parse_using({"quantity": 2, "modelSpec": "", "itemName": AR}, f"買 {AR} 數量:2 {ZAGG_SHARE}")
+check("LLM 沒把打的字當成品項 → 不會不見", fields(parsed), ("add", ZAGG, 2, f"{AR} 數量:2"))
+parsed, _ = parse_using({"quantity": 43, "modelSpec": "穹灰"}, f"買 我要 43 穹灰 {ZAGG_SHARE}")
+check("LLM 把鞋碼當成件數 → 改成 1 件，鞋碼留在規格", fields(parsed), ("add", ZAGG, 1, "我要 43 穹灰"))
+parsed, _ = parse_using({"quantity": 1, "modelSpec": "型號:深空灰 的"}, f"買 請幫我買型號:深空灰 的 {ZAGG_SHARE}")
+check("LLM 留下的欄位名稱和「的」也會去掉", fields(parsed), ("add", ZAGG, 1, "深空灰"))
 parsed, asked = parse_using({}, f"買 {ZAGG_SHARE}")
 check("什麼都沒打 → 一件、不用問 LLM", (fields(parsed), asked), (("add", ZAGG, 1, ""), []))
 old_style = {"action": "add", "itemName": "小米風扇", "quantity": 2, "modelSpec": None, "url": ""}
@@ -150,6 +156,29 @@ parsed, asked = parse_using(old_style, "買 兩台小米風扇 https://e.tb.cn/h
 check("沒貼標題 → 走原本的 prompt，null 不會變成 None 字樣", (fields(parsed), asked[0][0]), (("add", "小米風扇", 2, ""), bot.SYSTEM_PROMPT))
 parsed, asked = parse_using({"action": "delete", "itemName": ZAGG}, f"買錯了 幫我刪掉 {ZAGG_SHARE}")
 check("「買錯了 幫我刪掉」不會變成新增", (parsed["action"], asked[0][0]), ("delete", bot.SYSTEM_PROMPT))
+
+print("\nsplit_typed：寫法明確就用規則拆，看不準回 None 交給 LLM")
+
+for typed, expect in [
+    (f"兩個 {AR}", (2, AR)), ("兩個 iphone 17pro AR鋼化膜 3片裝", (2, "iphone 17pro AR鋼化膜 3片裝")),
+    ("AR鋼化膜", (1, "AR鋼化膜")), ("17pro 高清款 三個", (3, "17pro 高清款")), ("1個型號:深空灰 的", (1, "深空灰")),
+    ("三個", (3, "")), ("2", (2, "")), ("43 穹灰", (1, "43 穹灰")), ("256G 銀色", (1, "256G 銀色")),
+    ("兩雙 42 黑色", (2, "42 黑色")), ("顏色:霧藍 2件", (2, "霧藍")), ("白色兩個", (2, "白色")), ("兩個的 黑色", (2, "黑色")),
+    ("十二個 白色", (12, "白色")), ("二十五個", (25, "")), ("3片裝 兩份", (2, "3片裝")), ("三片裝 透明", (1, "三片裝 透明")),
+    ("A32 5G/超清款 3片裝", (1, "A32 5G/超清款 3片裝")), ("iphone17兩個", None), ("兩頂 黑色", (2, "黑色")),
+    ("顏色:黑 尺寸:L", (1, "顏色:黑 尺寸:L")),
+    ("紫色四包200張", (1, "紫色四包200張")), ("四包200張 紫色", (1, "四包200張 紫色")), ("三件套 白色", (1, "三件套 白色")), ("兩件式 L", (1, "兩件式 L")),
+    ("兩套 三件套 白色", (2, "三件套 白色")), ("兩份 四包200張", (2, "四包200張")), ("兩個人用 白色", None), ("四包 200張", None), ("黑色 100張", None),
+    ("黑色 x2", (2, "黑色")), ("黑色*3", (3, "黑色")), ("兩個 黑色 x2", None), ("AR鋼化膜 x2", (2, "AR鋼化膜")), ("黑色 vivo X90", None), ("vivo x9", None), ("黑色 數量:2", None), ("黑色跟白色各一個", None), ("第三個", None), ("四季款 米色", None),
+    ("我要兩個黑色的", None), ("兩個 黑色 謝謝", None), ("黑色兩個 白色一個", None), ("17pro3個", None), ("三四個", None), ("2個裝飾品", (2, "裝飾品")),
+    ("一組 磨砂卡册+20页黑色双面360个卡位 【送100个卡膜】", None),
+]:
+    check(typed, bot.split_typed(typed), expect)
+
+check("LLM 抄了沒有量詞的數字才算抄錯", [bot.copied_bare_number(q, t) for q, t in (
+    (43, "我要 43 穹灰"), (200, "紫色四包 200 色"), (3, "黑色 3片裝"),
+    (2, "黑色 x2"), (2, "黑色 數量:2"), (2, "黑色各2 謝謝"), (2, "42 黑色 2雙"), (2, "黑色跟白色各一個"), (1, "1 黑色"), (3, "3"))],
+      [True, True, True, False, False, False, False, False, False, False])
 
 print("\nsafe_quantity")
 
@@ -1643,6 +1672,41 @@ async def component_duplicate_add():
 
 
 asyncio.run(component_duplicate_add())
+
+
+async def component_large_quantity():
+    stub()
+    written = []
+
+    async def store(payload):
+        written.append(copy_state(payload))
+        if payload.get("force"):
+            return FakeResp(200, {"status": "added"})
+        return FakeResp(409, {"status": "duplicate", "rows": [{"itemName": "球鞋", "spec": "", "qty": 1, "id": "old"}]})
+
+    bot.sheet_call = store
+    request = {"action": "add", "senderName": AMY.name, "senderId": str(AMY.id), "itemName": "球鞋",
+               "modelSpec": "穹灰", "quantity": 43, "url": "https://e.tb.cn/shoe", "shareText": "買球鞋"}
+    await bot.send_add(FakeMsg(AMY, CHAN), request)
+    prompt, token = SENT[-1], next(iter(bot.ADD_PENDING))
+    check("數量很大先問，還不寫表格", (written, "43 件" in prompt.content, "穹灰" in prompt.content, prompt.buttons),
+          ([], True, True, [f"sl:qty:{token}:y", f"sl:qty:{token}:n"]))
+    denied = await component(BOB, prompt, f"sl:qty:{token}:y")
+    check("其他人不能替登記者確認數量", (written, denied.response.events[0]["ephemeral"]), ([], True))
+    await component(AMY, prompt, f"sl:qty:{token}:n")
+    check("取消後不寫表格", (written, bot.ADD_PENDING, "沒有登記" in SENT[-1].content), ([], {}, True))
+    await bot.send_add(FakeMsg(AMY, CHAN), request)
+    token = next(iter(bot.ADD_PENDING))
+    await component(AMY, SENT[-1], f"sl:qty:{token}:y")
+    token = next(iter(bot.ADD_PENDING))
+    check("確認數量後仍會檢查重複登記", (len(written), SENT[-1].buttons), (1, [f"sl:dup:{token}:y", f"sl:dup:{token}:n"]))
+    await component(AMY, SENT[-1], f"sl:dup:{token}:y")
+    check("再加一筆時不會重問數量", (len(written), written[-1]["quantity"], bot.ADD_PENDING), (2, 43, {}))
+    await bot.send_add(FakeMsg(AMY, CHAN), {**request, "quantity": 10, "force": True})
+    check("剛好 10 件不用確認", (len(written), bot.ADD_PENDING), (3, {}))
+
+
+asyncio.run(component_large_quantity())
 
 
 async def component_delete_buttons():

@@ -340,7 +340,11 @@ groq_client = AsyncOpenAI(
 )
 # Llama 3.3 70B 已於 2026-08-16 對免費／Developer 方案下線（打了會回 404）。
 # 官方替代：openai/gpt-oss-120b（正式版）或 qwen/qwen3.6-27b（預覽，中文較強）
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")  # 結算比對商品，以及解析訊息的備援
+# 解析「買／刪除」訊息先用這個，失敗才用 GROQ_MODEL。兩個模型的免費額度分開算（各 100 次／天）。
+PARSE_MODEL = os.getenv("PARSE_MODEL", "qwen/qwen3.8-27b")
+# 有備援，所以不讓 SDK 自己重試，也不等太久
+parse_client = AsyncOpenAI(base_url="https://api.groq.com/openai/v1", api_key=GROQ_API_KEY, max_retries=0, timeout=20)
 GROQ_MAX_RETRIES = 3
 
 # 結算時讀截圖用的視覺模型。有設 LOCAL_VISION_URL 就先用本地模型（截圖不離開自己的機器），
@@ -408,52 +412,49 @@ DELETE_INTENT_RE = re.compile(r"刪除|刪掉|移除|取消|不用買|不想買|
 
 
 async def ask_groq(system_prompt: str, content: str) -> dict | None:
-    """呼叫 Groq API 解析訊息，含 429 自動重試，回傳 JSON 物件或 None。"""
-    raw_text = ""
+    """呼叫 Groq API 解析訊息，回傳 JSON 物件或 None。
 
+    先問 PARSE_MODEL；額度用完、逾時、模型下線或回的不是 JSON 物件，就馬上改問 GROQ_MODEL。
+    兩個都不行而且有 429 時，才等一下再從頭試。
+    """
     for attempt in range(1, GROQ_MAX_RETRIES + 1):
-        try:
-            response = await groq_client.chat.completions.create(
-                model=GROQ_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": content},
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.1,
-                # gpt-oss 是 reasoning model，會先產生推理 token 再輸出 JSON。
-                # 上限太小的話推理就把額度用完，JSON 還沒生成完 Groq 就回
-                # 400 json_validate_failed（512 遇到長分享文必炸，實測要 ~700）。
-                # 上限只是安全網，不影響實際用量。
-                max_tokens=2048,
-                # 刻意不設 reasoning_effort="low"：省 6 成 token，但遇到網址緊貼
-                # 中文的長分享文會抽不出商品名（實測 3 次有 2 次回空字串），
-                # 品質比那點額度重要。
-            )
-            raw_text = response.choices[0].message.content.strip()
-            parsed = json.loads(raw_text)
-            if not isinstance(parsed, dict):
-                print(f"[ERROR] LLM 回傳的不是 JSON 物件: {raw_text!r}")
-                return None
-            return parsed
+        limited = False
+        for model in dict.fromkeys((PARSE_MODEL, GROQ_MODEL)):
+            try:
+                response = await parse_client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": content},
+                    ],
+                    response_format={"type": "json_object"},
+                    temperature=0.1,
+                    # gpt-oss 是 reasoning model，會先產生推理 token 再輸出 JSON。
+                    # 上限太小的話推理就把額度用完，JSON 還沒生成完 Groq 就回
+                    # 400 json_validate_failed（512 遇到長分享文必炸，實測要 ~700）。
+                    # 上限只是安全網，不影響實際用量。
+                    max_tokens=2048,
+                    # 刻意不設 reasoning_effort="low"：省 6 成 token，但遇到網址緊貼
+                    # 中文的長分享文會抽不出商品名（實測 3 次有 2 次回空字串），
+                    # 品質比那點額度重要。
+                )
+                parsed = json.loads((response.choices[0].message.content or "").strip())
+                if isinstance(parsed, dict):
+                    return parsed
+                print(f"[WARN] {model} 回傳的不是 JSON 物件: {parsed!r}")
+            except RateLimitError:
+                limited = True
+                print(f"[WARN] {model} 429 rate limit（第 {attempt}/{GROQ_MAX_RETRIES} 輪）")
+            except Exception as e:
+                print(f"[WARN] {model} 解析失敗: {type(e).__name__}: {e}")
+        if not limited:
+            break
+        if attempt < GROQ_MAX_RETRIES:
+            wait_sec = min(10 * attempt, 30)
+            print(f"[WARN] 等待 {wait_sec} 秒再試...")
+            await asyncio.sleep(wait_sec)
 
-        except json.JSONDecodeError as e:
-            print(f"[ERROR] LLM 回傳的不是有效 JSON: {e}")
-            return None
-
-        except RateLimitError:
-            if attempt < GROQ_MAX_RETRIES:
-                wait_sec = min(10 * attempt, 30)
-                print(f"[WARN] Groq 429 rate limit，第 {attempt} 次重試，等待 {wait_sec} 秒...")
-                await asyncio.sleep(wait_sec)
-                continue
-            print(f"[ERROR] Groq rate limit，重試 {GROQ_MAX_RETRIES} 次後放棄")
-            return None
-
-        except Exception as e:
-            print(f"[ERROR] 呼叫 Groq 時發生錯誤 (attempt {attempt}/{GROQ_MAX_RETRIES}): {e}")
-            return None
-
+    print("[ERROR] 所有解析模型都失敗，放棄")
     return None
 
 
@@ -1871,7 +1872,7 @@ async def on_ready():
         print(f"Allowed channel IDs: {sorted(ALLOWED_CHANNEL_IDS)}")
     else:
         print("Allowed channel IDs: 不限制（所有頻道都會處理）")
-    print(f"LLM: Groq {GROQ_MODEL} ✓")
+    print(f"LLM: Groq {PARSE_MODEL}（失敗改用 {GROQ_MODEL}）✓")
     reader = f"本地 {LOCAL_VISION_MODEL} @ {LOCAL_VISION_URL}（失敗退回 Groq {VISION_MODEL}）" if LOCAL_VISION_URL else f"Groq {VISION_MODEL}"
     print(f"結算: 讀圖 {reader}，已載入 {len(SETTLEMENTS)} 筆結算紀錄")
     await recover_commits()

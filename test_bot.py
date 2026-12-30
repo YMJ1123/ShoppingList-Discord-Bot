@@ -127,11 +127,11 @@ def parse_using(answer, text):
         asked.append((kw["messages"][0]["content"], kw["messages"][1]["content"]))
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(answer)))])
 
-    real, bot.groq_client = bot.groq_client, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    real, bot.parse_client = bot.parse_client, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     try:
         return asyncio.run(bot.parse_with_llm(text)), asked
     finally:
-        bot.groq_client = real
+        bot.parse_client = real
 
 
 def fields(parsed):
@@ -156,6 +156,51 @@ parsed, asked = parse_using(old_style, "買 兩台小米風扇 https://e.tb.cn/h
 check("沒貼標題 → 走原本的 prompt，null 不會變成 None 字樣", (fields(parsed), asked[0][0]), (("add", "小米風扇", 2, ""), bot.SYSTEM_PROMPT))
 parsed, asked = parse_using({"action": "delete", "itemName": ZAGG}, f"買錯了 幫我刪掉 {ZAGG_SHARE}")
 check("「買錯了 幫我刪掉」不會變成新增", (parsed["action"], asked[0][0]), ("delete", bot.SYSTEM_PROMPT))
+
+print("\nask_groq：Qwen 主力，失敗馬上換 gpt-oss-120b")
+
+
+def ask_using(*answers):
+    """依序給假回答（字串＝內容，例外＝丟出），回傳 (結果, 問過的模型, 等待秒數)。"""
+    models, waits, queue = [], [], list(answers)
+
+    async def create(**kw):
+        models.append("主力" if kw["model"] == bot.PARSE_MODEL else "備援" if kw["model"] == bot.GROQ_MODEL else kw["model"])
+        answer = queue.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=answer))])
+
+    async def no_wait(seconds):
+        waits.append(seconds)
+
+    real = bot.parse_client, bot.asyncio.sleep
+    bot.parse_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    bot.asyncio.sleep = no_wait
+    try:
+        return asyncio.run(bot.ask_groq("p", "t")), models, waits
+    finally:
+        bot.parse_client, bot.asyncio.sleep = real
+
+
+def groq_error(kind, status):
+    return kind(str(status), response=httpx.Response(status, request=httpx.Request("POST", "http://x")), body=None)
+
+
+LIMIT, GONE, GOOD = groq_error(openai.RateLimitError, 429), groq_error(openai.NotFoundError, 404), '{"quantity": 2}'
+for label, answers, expect in [
+    ("主力正常就不問備援", (GOOD,), ({"quantity": 2}, ["主力"], [])),
+    ("主力額度用完 → 馬上換備援，不用等", (LIMIT, GOOD), ({"quantity": 2}, ["主力", "備援"], [])),
+    ("主力模型下線 → 換備援", (GONE, GOOD), ({"quantity": 2}, ["主力", "備援"], [])),
+    ("主力逾時 → 換備援", (TimeoutError(), GOOD), ({"quantity": 2}, ["主力", "備援"], [])),
+    ("主力回的不是 JSON → 換備援", ("抱歉", GOOD), ({"quantity": 2}, ["主力", "備援"], [])),
+    ("主力回陣列或空的 → 換備援", ("[1]", GOOD), ({"quantity": 2}, ["主力", "備援"], [])),
+    ("主力內容是 None → 換備援", (None, GOOD), ({"quantity": 2}, ["主力", "備援"], [])),
+    ("兩個都 429 → 等一下從主力再試", (LIMIT, LIMIT, GOOD), ({"quantity": 2}, ["主力", "備援", "主力"], [10])),
+    ("一直 429 → 三輪後放棄", (LIMIT,) * 6, (None, ["主力", "備援"] * 3, [10, 20])),
+    ("兩個都壞但不是 429 → 不用等，直接放棄", (GONE, GONE), (None, ["主力", "備援"], [])),
+]:
+    check(label, ask_using(*answers), expect)
 
 print("\nsplit_typed：寫法明確就用規則拆，看不準回 None 交給 LLM")
 

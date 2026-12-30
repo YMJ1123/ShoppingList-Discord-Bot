@@ -12,7 +12,7 @@ v2 的使用方式見 [USAGE.md](USAGE.md)。本文件後半保留原 n8n workfl
 ## Features / 功能簡介
 
 - 在指定的 Discord 頻道監聽指令（不用 @ bot，直接打指令即可）
-- **AI 自然語言解析**（透過 Groq API，預設 `openai/gpt-oss-120b`，可用 `GROQ_MODEL` 更換）：
+- **AI 自然語言解析**（透過 Groq API，預設 `qwen/qwen3.8-27b`，失敗時改用 `openai/gpt-oss-120b`，可用 `PARSE_MODEL`、`GROQ_MODEL` 更換）：
   - 不需要嚴格格式，用自然語言即可
   - `買 兩台白色的小米風扇 https://...`
   - `買 【淘宝】... https://e.tb.cn/h.xxx 「電動牙刷」`
@@ -108,7 +108,8 @@ GOOGLE_CREDENTIALS=/run/secrets/google-oauth.json
 
 | 變數 | 預設 | 用途 |
 |------|------|------|
-| `GROQ_MODEL` | `openai/gpt-oss-120b` | 解析訊息、結算時比對商品用的文字模型 |
+| `PARSE_MODEL` | `qwen/qwen3.8-27b` | 解析「買／刪除」訊息優先用的文字模型 |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | 結算時比對商品用的文字模型，也是解析訊息的備援 |
 | `VISION_MODEL` | `qwen/qwen3.8-27b` | 結算時讀截圖用的 Groq 視覺模型（沒設本地模型時使用，或本地失敗時的後備） |
 | `LOCAL_VISION_URL` | （不用本地） | 本地視覺模型的 OpenAI 相容網址，例如 Ollama `http://host.docker.internal:11434/v1`。本地失敗、逾時或讀不完整時，截圖會送到 Groq 後備模型 |
 | `LOCAL_VISION_MODEL` | `qwen3-vl:8b-instruct` | 本地視覺模型的名稱 |

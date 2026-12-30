@@ -88,6 +88,69 @@ CASES = [
 for label, text, expect in CASES:
     check(label, bot.extract_first_url(text), expect)
 
+# ============================================================
+# 2026-12-29 的實際案例：打的是「iphone 17pro AR增透超清鋼化膜」，分享文的標題也是鋼化膜，
+# LLM 把打的字填進商品名稱、把標題連同口令碼 MF278 填進規格，兩欄剛好相反。
+print("\nsplit_share_text：使用者打的字和分享文的標題要分開（2026-12-29 迴歸）")
+
+ZAGG = "美国ZAGG自格适用于iPhone15/15Plus/16/16Pro/16Plus/16PraMax/17钢化膜"
+ZAGG_SHARE = f"【淘宝】假一赔四 https://e.tb.cn/h.Q0yzIQWy9CjZdSu?tk=rVqC6scaz81 MF278 「{ZAGG}」\n点击链接直接打开 或者 淘宝搜索直接打开"
+AR = "iphone 17pro AR增透超清鋼化膜"
+
+for label, text, expect in [
+    ("打在分享文前面", f"買 兩個 {AR} {ZAGG_SHARE}", (f"兩個 {AR}", ZAGG)),
+    ("打在分享文後面", f"買 {ZAGG_SHARE} {AR} 兩個", (f"{AR} 兩個", ZAGG)),
+    ("自己打的「」不會被當成標題", f"買 「AR膜」 「17pro」 {ZAGG_SHARE}", ("「AR膜」 「17pro」", ZAGG)),
+    ("什麼都沒打", f"買 {ZAGG_SHARE}", ("", ZAGG)),
+    ("自己打的【】要留著", f"買 S25 ultra【磁吸】黑框 {ZAGG_SHARE}", ("S25 ultra【磁吸】黑框", ZAGG)),
+    ("京東分享文", "買 三個【京东】https://3.cn/2xg-u4yO?jkl=@Y9REz3XyOu@ 「牧高笛旅行枕」\n点击链接直接打开", ("三個", "牧高笛旅行枕")),
+    ("markdown 包裝的長網址", MSG_ADD, ("一組 磨砂卡册+20页黑色双面360个卡位 【送100个卡膜】", "卡片收集册卡牌活页收藏册小马宝莉叶罗丽火影九格活页卡册卡页")),
+    ("完整的 markdown 連結", "買 兩個 [https://a.com/x](https://a.com/x) 「風扇」", ("兩個", "風扇")),
+    ("沒貼標題 → 照舊整段給 LLM", "買 兩台白色的小米風扇 https://e.tb.cn/h.xxx", None),
+    ("「」只在網址前面 → 照舊", "買 「電動牙刷」 https://e.tb.cn/h.xxx", None),
+    ("沒有網址", "買 「電動牙刷」", None),
+]:
+    check(label, bot.split_share_text(text), expect)
+
+check("備援：只剪掉開頭的購買數量", [bot.typed_spec(t) for t in (f"兩個 {AR}", "1個型號:深空灰 的", "三個", "2", "")],
+      [AR, "型號:深空灰", "", "", ""])
+check("備援：包裝規格不是數量", [bot.typed_spec(t) for t in ("3片裝 透明", "四包200張 紫色", "43穹灰")], ["3片裝 透明", "四包200張 紫色", "43穹灰"])
+
+print("\nparse_with_llm：標題由程式決定，LLM 只看使用者打的字")
+
+
+def parse_using(answer, text):
+    """用假的 Groq 回答解析一則訊息，回傳 (解析結果, 送給 LLM 的 [(prompt, 內容)])。"""
+    asked = []
+
+    async def create(**kw):
+        asked.append((kw["messages"][0]["content"], kw["messages"][1]["content"]))
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(answer)))])
+
+    real, bot.groq_client = bot.groq_client, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    try:
+        return asyncio.run(bot.parse_with_llm(text)), asked
+    finally:
+        bot.groq_client = real
+
+
+def fields(parsed):
+    return parsed["action"], parsed["itemName"], parsed["quantity"], parsed["modelSpec"]
+
+
+parsed, asked = parse_using({"quantity": 2, "modelSpec": AR}, f"買 兩個 {AR} {ZAGG_SHARE}")
+check("打的字進規格、標題進商品名稱", fields(parsed), ("add", ZAGG, 2, AR))
+check("LLM 看不到標題、口令碼和標語", asked, [(bot.TYPED_PROMPT, f"兩個 {AR}")])
+parsed, _ = parse_using({"quantity": 2, "modelSpec": "", "itemName": AR}, f"買 兩個 {AR} {ZAGG_SHARE}")
+check("LLM 沒把打的字當成品項 → 不會不見", fields(parsed), ("add", ZAGG, 2, AR))
+parsed, asked = parse_using({}, f"買 {ZAGG_SHARE}")
+check("什麼都沒打 → 一件、不用問 LLM", (fields(parsed), asked), (("add", ZAGG, 1, ""), []))
+old_style = {"action": "add", "itemName": "小米風扇", "quantity": 2, "modelSpec": None, "url": ""}
+parsed, asked = parse_using(old_style, "買 兩台小米風扇 https://e.tb.cn/h.xxx")
+check("沒貼標題 → 走原本的 prompt，null 不會變成 None 字樣", (fields(parsed), asked[0][0]), (("add", "小米風扇", 2, ""), bot.SYSTEM_PROMPT))
+parsed, asked = parse_using({"action": "delete", "itemName": ZAGG}, f"買錯了 幫我刪掉 {ZAGG_SHARE}")
+check("「買錯了 幫我刪掉」不會變成新增", (parsed["action"], asked[0][0]), ("delete", bot.SYSTEM_PROMPT))
+
 print("\nsafe_quantity")
 
 for label, got, expect in [
